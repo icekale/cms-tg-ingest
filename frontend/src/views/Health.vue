@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { NButton, NCard, NDescriptions, NDescriptionsItem, NTag, useMessage } from 'naive-ui'
 import { RouterLink } from 'vue-router'
 import { api } from '../api'
@@ -9,6 +9,15 @@ const message = useMessage()
 const health = ref(null)
 async function load() { try { health.value = await api.health() } catch (err) { message.error(err.message) } }
 onMounted(load)
+const runnerStatus = computed(() => {
+  const state = health.value
+  if (!state?.enabled) return { type: 'default', text: '已停用' }
+  if (state.runner_state === 'error') return { type: 'error', text: '运行异常' }
+  if (state.runner_state === 'stopped') return { type: 'warning', text: '已停止' }
+  if (state.runner_heartbeat_stale) return { type: 'warning', text: '心跳过期' }
+  if (!state.runner_heartbeat_at) return { type: 'default', text: '等待首次心跳' }
+  return { type: 'success', text: '运行正常' }
+})
 const guardTagType = (status) => ({ installed: 'success', missing: 'error', unknown: 'default', not_applicable: 'default' })[status] || 'default'
 const guardLabel = (status) => ({ installed: '已安装', missing: '未安装', unknown: '状态未知', not_applicable: '不适用' })[status] || status
 </script>
@@ -16,7 +25,7 @@ const guardLabel = (status) => ({ installed: '已安装', missing: '未安装', 
 <template>
   <div class="page-title"><div><h1>本地健康</h1><p>TaskRunner、115 风控冷却和等待原因。</p></div><div class="page-actions"><n-button secondary @click="load">刷新</n-button></div></div>
   <n-card v-if="health">
-    <n-tag :type="health.runner_heartbeat_stale ? 'warning' : 'success'">{{ health.runner_heartbeat_stale ? '心跳过期' : '运行正常' }}</n-tag>
+    <n-tag :type="runnerStatus.type">{{ runnerStatus.text }}</n-tag>
     <n-descriptions bordered :column="2" style="margin-top: 18px">
       <n-descriptions-item label="待执行">{{ health.pending_count }}</n-descriptions-item>
       <n-descriptions-item label="运行中">{{ health.running_count }}</n-descriptions-item>

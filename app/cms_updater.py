@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import socket
+import stat
+import subprocess
+import tempfile
 import time
 import urllib.request
 from http.client import HTTPConnection
@@ -121,21 +125,31 @@ def docker_pull_image(socket_path: str, image: str, tag: str = "latest") -> str:
             f"/images/create?{query}",
         )
         response = conn.getresponse()
-        while response.read(65536):
-            pass
         status = int(response.status or 0)
-        conn.close()
-        conn = None
-        if status in {200, 201}:
-            return "pulled"
-        return f"pull failed status={status}"
+        if status not in {200, 201}:
+            return f"pull failed status={status}"
+        # The Engine can report a pull failure in NDJSON *after* sending HTTP 200.
+        seen = False
+        for line in iter(lambda: response.readline(1024 * 1024 + 1), b""):
+            if len(line) > 1024 * 1024:
+                return "pull failed: oversized progress event"
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                return "pull failed: invalid progress event"
+            if "error" in event or "errorDetail" in event:
+                detail = event.get("errorDetail") or {}
+                reason = event.get("error") or (detail.get("message") if isinstance(detail, dict) else detail)
+                return f"pull failed: {str(reason or 'Docker Engine error')[:200]}"
+            seen = True
+        return "pulled" if seen else "pull failed: empty progress stream"
     except Exception as exc:  # noqa: BLE001 - updater must never crash the loop
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
         return f"pull error: {type(exc).__name__}: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
+
 
 
 def docker_container_started_at(socket_path: str, container: str) -> str:
@@ -368,30 +382,44 @@ def verify_cms_guards(
     return False, last
 
 
-def patch_compose_image(compose_dir: str, new_image: str) -> str:
+def patch_compose_image(compose_dir: str, new_image: str, *, service: str = "cloud-media-sync") -> str:
     directory = str(compose_dir or "").strip()
     if not directory:
         return "compose 未配置，Unraid 下次 Apply 可能仍是旧标签"
     path = Path(directory) / "docker-compose.yml"
     if not path.is_file():
         return "compose 未挂载，Unraid 下次 Apply 可能仍是旧标签"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", service) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*", new_image):
+        return "compose 未更新：服务名或镜像引用格式错误"
+    patcher = Path(__file__).resolve().parents[1] / "scripts" / "cms-strm-guard" / "compose-image.awk"
+    temp_path = None
     try:
-        text = path.read_text(encoding="utf-8")
-        updated, count = re.subn(r"^(\s*image:\s*)\S+", rf"\g<1>{new_image}", text, count=1, flags=re.M)
-        if count != 1:
-            return "compose 中未找到 image 行"
-        path.write_text(updated, encoding="utf-8")
+        updated = subprocess.run(
+            ["awk", "-v", f"service={service}", "-v", f"image={new_image}", "-f", str(patcher), str(path)],
+            capture_output=True, check=False,
+        )
+        if updated.returncode:
+            return f"compose 未更新：请核对 {service} 的 image 行"
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temp_path = Path(output.name)
+            output.write(updated.stdout)
+            os.fchmod(output.fileno(), stat.S_IMODE(path.stat().st_mode))
+        os.replace(temp_path, path)
     except OSError as exc:
         return f"compose 未更新：{exc}"
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     return ""
 
 
-def _rollback_upgrade(socket_path: str, container: str, old_name: str, *, remove_new: bool) -> None:
+def _rollback_upgrade(socket_path: str, container: str, old_name: str, *, remove_new: bool) -> str:
     if remove_new:
-        docker_stop_container(socket_path, container)
-        docker_remove_container(socket_path, container)
-    docker_rename_container(socket_path, old_name, container)
-    docker_start_container(socket_path, container)
+        # Force removal also handles a replacement that never started.
+        error = docker_remove_container(socket_path, container)
+        if error:
+            return error
+    return docker_rename_container(socket_path, old_name, container) or docker_start_container(socket_path, container)
 
 
 class CmsVersionChecker:
@@ -637,24 +665,31 @@ class CmsVersionChecker:
         if pull_result != "pulled":
             return persist("failed", pull_result, f"镜像拉取失败：{pull_result}")
 
-        docker_remove_container(socket_path, old_name)
+        def rollback(reason: str, *, remove_new: bool) -> dict[str, Any]:
+            error = _rollback_upgrade(socket_path, container, old_name, remove_new=remove_new)
+            if error:
+                message = f"{reason}；回滚失败：{error}。请检查保留的 {old_name} 容器"
+                return persist("failed", message, message)
+            return persist("failed", reason, f"{reason}；已回滚")
+
+        # An existing backup may be the operator's only recoverable container.
+        # Let the rename fail on a name collision; never force-remove that backup.
         rename_error = docker_rename_container(socket_path, container, old_name)
         if rename_error:
             return persist("failed", rename_error, f"无法备份当前容器：{rename_error}")
-        docker_stop_container(socket_path, old_name)
+        stop_error = docker_stop_container(socket_path, old_name)
+        if stop_error:
+            return rollback(f"旧容器停止失败：{stop_error}", remove_new=False)
 
         create_error = docker_create_container(socket_path, container, inspect, target_image)
         if create_error:
-            _rollback_upgrade(socket_path, container, old_name, remove_new=False)
-            return persist("failed", create_error, f"容器重建失败，已回滚：{create_error}")
+            return rollback(f"容器重建失败：{create_error}", remove_new=False)
 
         start_error = docker_start_container(socket_path, container)
         if start_error:
-            _rollback_upgrade(socket_path, container, old_name, remove_new=True)
-            return persist("failed", start_error, f"容器启动失败，已回滚：{start_error}")
+            return rollback(f"容器启动失败：{start_error}", remove_new=True)
         if not docker_wait_running(socket_path, container):
-            _rollback_upgrade(socket_path, container, old_name, remove_new=True)
-            return persist("failed", "容器未能进入 running", "容器未能进入 running，已回滚")
+            return rollback("容器未能进入 running", remove_new=True)
 
         ok, reason = verify_cms_guards(
             container=container,
@@ -662,14 +697,17 @@ class CmsVersionChecker:
             workflow_mode=self.workflow_mode,
         )
         if not ok:
-            _rollback_upgrade(socket_path, container, old_name, remove_new=True)
-            return persist("failed", reason, f"STRM 守卫验证失败，已回滚：{reason}")
+            return rollback(f"STRM 守卫验证失败：{reason}", remove_new=True)
 
-        docker_remove_container(socket_path, old_name)
-        compose_note = patch_compose_image(str(settings.get("compose_dir") or ""), target_image)
+        backup_error = docker_remove_container(socket_path, old_name)
+        labels = (inspect.get("Config") or {}).get("Labels") or {}
+        service = str(labels.get("com.docker.compose.service") or container)
+        compose_note = patch_compose_image(str(settings.get("compose_dir") or ""), target_image, service=service)
         message = f"CMS 已升级到 {version}"
+        if backup_error:
+            message += f"；旧容器 {old_name} 待清理：{backup_error}"
         if compose_note:
-            message = f"{message}；{compose_note}"
+            message += f"；{compose_note}"
         # Persist the tag we just installed. The previous current_version is
         # the old CMS login string and would keep the settings page stale.
         if hasattr(self.cms, "_cached_version"):

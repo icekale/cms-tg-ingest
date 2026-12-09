@@ -78,6 +78,22 @@ class HdhiveProxyClientTests(unittest.TestCase):
             self.assertIn("Mozilla/5.0", http.calls[0][3]["User-Agent"])
             self.assertNotIn("refresh-should-not-be-used", repr(http.calls[0]))
 
+    def test_resource_price_and_boolean_flags_reject_lossy_values(self):
+        from app.clients.hdhive import _as_bool
+
+        self.assertFalse(_as_bool("false"))
+        self.assertFalse(_as_bool("0"))
+        self.assertTrue(_as_bool("true"))
+        base = {
+            "slug": "candidate", "pan_type": "115", "validate_status": "valid",
+            "unlock_points": 4.5, "is_unlocked": "false",
+        }
+        resource = HdhiveProxyClient._resource(base)
+        self.assertIsNone(resource.unlock_points)
+        self.assertFalse(resource.is_unlocked)
+        self.assertTrue(HdhiveProxyClient._resource({**base, "unlock_points": "0", "is_unlocked": "1"}).is_unlocked)
+        self.assertEqual(HdhiveProxyClient._resource({**base, "unlock_points": "0"}).unlock_points, 0)
+
     def test_resolve_tv_page_extracts_server_rendered_metadata(self):
         html = r'''
         <script>

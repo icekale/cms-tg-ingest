@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
-from collections import defaultdict
+import tempfile
+import time
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-import time
 
 from .database import Database
-from .sqlite_utils import sqlite_foreign_key_check, sqlite_quick_check
+from .sqlite_utils import sqlite_quick_check
 
 
 SYNTHETIC_EXECUTABLE = 0
@@ -91,6 +93,11 @@ def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def sqlite_file_paths(database: Path) -> tuple[Path, ...]:
+    path = database.resolve()
+    return (path, *(Path(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")))
+
+
 def _file_hash(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -103,6 +110,16 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(f"{path.expanduser().resolve().as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     return connection
+
+
+def _require_columns(connection: sqlite3.Connection, table: str, required: set[str]) -> set[str]:
+    columns = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+    if not columns:
+        raise MigrationError(f"missing required legacy table: {table}")
+    missing = required - columns
+    if missing:
+        raise MigrationError(f"missing legacy columns in {table}: {', '.join(sorted(missing))}")
+    return columns
 
 
 def _table_names(connection: sqlite3.Connection) -> set[str]:
@@ -128,16 +145,14 @@ def _int_or_none(value: Any) -> int | None:
     return int(value)
 
 
-def _task_links(task: dict[str, Any]) -> tuple[int | None, int | None]:
-    typed = _int_or_none(task.get("submission_id"))
+def _task_metadata(task: dict[str, Any]) -> dict[str, Any]:
     try:
         metadata = json.loads(task.get("metadata_json") or "{}")
     except json.JSONDecodeError as exc:
         raise MigrationError(f"task {task.get('id')} metadata_json is invalid") from exc
-    json_id = None
-    if isinstance(metadata, dict):
-        json_id = _int_or_none(metadata.get("submission_id"))
-    return typed, json_id
+    if not isinstance(metadata, dict):
+        raise MigrationError(f"task {task.get('id')} metadata_json must be an object")
+    return metadata
 
 
 def _copy_rows(destination: sqlite3.Connection, table: str, rows: list[dict[str, Any]], columns: list[str]) -> None:
@@ -169,15 +184,23 @@ def _recognition_tmdb_id(submission: dict[str, Any]) -> str:
     return str(recognition.get("tmdb_id") or "").strip()
 
 
-def _write_facts(destination: sqlite3.Connection, task_id: int, task: dict[str, Any], submission: dict[str, Any] | None) -> None:
+def _write_facts(
+    destination: sqlite3.Connection,
+    task_id: int,
+    task: dict[str, Any],
+    submission: dict[str, Any] | None,
+    *,
+    matched_submission: bool = False,
+) -> None:
     submission = submission or {}
     tmdb_id = str(task.get("tmdb_id") or _recognition_tmdb_id(submission) or "")
     category = str(submission.get("category_final") or task.get("category") or "")
     destination.execute(
         """
         INSERT OR REPLACE INTO task_media (
-            task_id, cms_task_id, title, media_type, tmdb_id, category, recognition_status, recognition_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            task_id, cms_task_id, title, media_type, tmdb_id, category, recognition_status, recognition_json,
+            cms_submission_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -188,15 +211,16 @@ def _write_facts(destination: sqlite3.Connection, task_id: int, task: dict[str, 
             category,
             str(submission.get("category_status") or ""),
             str(submission.get("recognition_json") or "{}"),
+            str(submission.get("status") or "") if matched_submission else "",
         ),
     )
-    if submission.get("own_share_code") or submission.get("own_share_file_id"):
+    if submission.get("own_share_code") or submission.get("own_share_file_id") or submission.get("workflow_phase"):
         destination.execute(
             """
             INSERT OR REPLACE INTO task_shares (
                 task_id, file_id, own_share_code, own_share_receive_code, canonical_name, alias_name,
-                canonical_manifest_json, validation_status, validation_error, share_sync_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                canonical_manifest_json, validation_status, validation_error, share_sync_status, workflow_phase
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -209,6 +233,7 @@ def _write_facts(destination: sqlite3.Connection, task_id: int, task: dict[str, 
                 str(submission.get("share_validation_status") or ""),
                 str(submission.get("share_validation_error") or ""),
                 str(submission.get("share_sync_status") or ""),
+                str(submission.get("workflow_phase") or ""),
             ),
         )
     if submission.get("move_status") or submission.get("dest_path") or submission.get("source_path"):
@@ -290,19 +315,63 @@ def migrate_legacy_databases(
     submissions_path: str | Path,
     output_path: str | Path,
 ) -> MigrationReport:
-    tasks_db = Path(tasks_path)
-    submissions_db = Path(submissions_path)
-    output_db = Path(output_path)
-    if output_db.exists():
+    tasks_db = Path(tasks_path).expanduser()
+    submissions_db = Path(submissions_path).expanduser()
+    output_db = Path(output_path).expanduser()
+    if os.path.lexists(output_db):
         raise MigrationError(f"output already exists: {output_db}")
+    for sidecar in sqlite_file_paths(output_db)[1:]:
+        if os.path.lexists(sidecar):
+            raise MigrationError(f"output has an existing SQLite sidecar: {sidecar}")
+    if not tasks_db.is_file() or not submissions_db.is_file():
+        raise MigrationError("both legacy source databases must be regular files")
+    if tasks_db.samefile(submissions_db):
+        raise MigrationError("tasks and submissions must be different databases")
+    if output_db.resolve() in (*sqlite_file_paths(tasks_db), *sqlite_file_paths(submissions_db)):
+        raise MigrationError("output path collides with a legacy database sidecar")
+    output_db.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cms-migration-", dir=output_db.parent) as temporary:
+        staging = Path(temporary)
+        tasks_snapshot = staging / "tasks.db"
+        submissions_snapshot = staging / "submissions.db"
+        with closing(_open_ro(tasks_db)) as tasks, closing(_open_ro(submissions_db)) as submissions:
+            # Pin both read transactions before copying any pages, including committed WAL frames.
+            # A commit while acquiring the pair could otherwise mix unrelated points in time.
+            before = tuple(reader.execute("PRAGMA data_version").fetchone()[0] for reader in (tasks, submissions))
+            for reader in (tasks, submissions):
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+            after = tuple(reader.execute("PRAGMA data_version").fetchone()[0] for reader in (tasks, submissions))
+            if before != after:
+                raise MigrationError("legacy sources changed while acquiring snapshots; retry migration")
+            for reader, target in ((tasks, tasks_snapshot), (submissions, submissions_snapshot)):
+                with closing(sqlite3.connect(target)) as writer:
+                    reader.backup(writer)
+
+        staged_output = staging / "unified.db"
+        staged_output.touch(mode=0o600, exist_ok=False)
+        report = _import_snapshots(tasks_snapshot, submissions_snapshot, staged_output)
+        validate_unified_database(staged_output)
+        # A same-filesystem link atomically publishes the complete DB only if the destination is absent.
+        try:
+            os.link(staged_output, output_db)
+        except FileExistsError as exc:
+            raise MigrationError(f"output already exists: {output_db}") from exc
+        return report
+
+
+def _import_snapshots(tasks_db: Path, submissions_db: Path, output_db: Path) -> MigrationReport:
     sqlite_quick_check(tasks_db)
     sqlite_quick_check(submissions_db)
     source_hashes = {"tasks": _file_hash(tasks_db), "submissions": _file_hash(submissions_db)}
-    source = _open_ro(tasks_db)
-    submissions_source = _open_ro(submissions_db)
-    created = False
-    try:
-        submission_columns = {row[1] for row in submissions_source.execute("PRAGMA table_info(submissions)")}
+    with closing(_open_ro(tasks_db)) as source, closing(_open_ro(submissions_db)) as submissions_source:
+        _require_columns(source, "tasks", {"id", "source_type", "source_key", "share_code", "receive_code", "current_stage", "status"})
+        _require_columns(source, "task_events", {"id", "task_id", "stage", "status"})
+        _require_columns(source, "task_operations", {"id", "task_id", "operation_key", "operation_type", "status"})
+        _require_columns(source, "runtime_state", {"key", "value", "updated_at"})
+        _require_columns(source, "quality_runs", {"id", "run_id", "run_date", "status"})
+        _require_columns(submissions_source, "parent_category_memory", {"parent_id", "category", "source"})
+        submission_columns = _require_columns(submissions_source, "submissions", {"id", "share_code", "receive_code", "url", "status"})
         unknown = sorted(submission_columns - KNOWN_SUBMISSION_COLUMNS)
         if unknown:
             raise MigrationError(f"unmapped submission columns: {', '.join(unknown)}")
@@ -345,49 +414,56 @@ def migrate_legacy_databases(
             if previous is not None and previous != request:
                 raise MigrationError(f"duplicate operation key {key} with different request identity")
             requests_by_key[key] = request
-        task_ids = {int(task["id"]) for task in tasks}
+        tasks_by_id = {int(task["id"]): task for task in tasks}
         for event in events:
-            if int(event["task_id"]) not in task_ids:
+            if int(event["task_id"]) not in tasks_by_id:
                 raise MigrationError(f"orphan event {event.get('id')} task_id={event['task_id']}")
         for operation in operations:
-            if int(operation["task_id"]) not in task_ids:
+            if int(operation["task_id"]) not in tasks_by_id:
                 raise MigrationError(f"orphan operation {operation.get('id')} task_id={operation['task_id']}")
         submissions_by_id = {int(row["id"]): row for row in submissions}
-        submissions_by_identity = {_identity(row): row for row in submissions}
-        claims: dict[int, set[int]] = defaultdict(set)
-        for task in tasks:
-            task_id = int(task["id"])
-            typed, json_id = _task_links(task)
+        submissions_by_identity: dict[tuple[str, str], int] = {}
+        for submission_id, row in submissions_by_id.items():
+            identity = _identity(row)
+            if not identity[0] or identity in submissions_by_identity:
+                raise MigrationError(f"submission {submission_id} has a missing or duplicate share identity")
+            submissions_by_identity[identity] = submission_id
+        matched: dict[int, int] = {}
+        linked_submissions: dict[int, dict[str, Any]] = {}
+        for task_id, task in tasks_by_id.items():
+            metadata = _task_metadata(task)
+            typed = _int_or_none(task.get("submission_id"))
+            json_id = _int_or_none(metadata.get("submission_id"))
             if typed is not None and json_id is not None and typed != json_id:
                 raise MigrationError(f"task {task_id} has conflicting typed/JSON submission links")
-            for linked in (typed, json_id):
-                if linked is not None:
-                    claims[linked].add(task_id)
+            linked_id = typed if typed is not None else json_id
             if str(task.get("source_type") or "") == "share":
-                matched = submissions_by_identity.get(_identity(task))
-                if matched is not None:
-                    claims[int(matched["id"])].add(task_id)
-        for submission_id, owners in claims.items():
-            if submission_id not in submissions_by_id:
-                raise MigrationError(f"task(s) {sorted(owners)} link missing submission {submission_id}")
-            if len(owners) > 1:
-                raise MigrationError(f"submission {submission_id} claimed by tasks {sorted(owners)}")
-            submission = submissions_by_id[submission_id]
-            owner_id = next(iter(owners))
-            owner = next(task for task in tasks if int(task["id"]) == owner_id)
-            if str(owner.get("source_type") or "") == "share" and _identity(owner) != _identity(submission):
-                raise MigrationError(f"task {owner_id} identity does not match submission {submission_id}")
-        matched = {submission_id: next(iter(owners)) for submission_id, owners in claims.items()}
+                identity = _identity(task)
+                if not identity[0]:
+                    raise MigrationError(f"task {task_id} has an empty share identity")
+                identity_id = submissions_by_identity.get(identity)
+                if linked_id is not None and identity_id != linked_id:
+                    raise MigrationError(f"task {task_id} identity does not match submission {linked_id}")
+                linked_id = identity_id
+            if linked_id is not None:
+                if linked_id not in submissions_by_id:
+                    raise MigrationError(f"task {task_id} links missing submission {linked_id}")
+                if linked_id in matched:
+                    raise MigrationError(f"submission {linked_id} claimed by tasks {matched[linked_id]} and {task_id}")
+                matched[linked_id] = task_id
+                linked_submissions[task_id] = submissions_by_id[linked_id]
+                # The unified row adapter addresses facts by task ID. The original ID is kept in the legacy map.
+                metadata["submission_id"] = task_id
+                task["metadata_json"] = _canonical(metadata)
         unmatched = [row for row in submissions if int(row["id"]) not in matched]
         unmatched.sort(key=lambda row: int(row["id"]))
-        max_task_id = max(task_ids) if task_ids else 0
+        max_task_id = max(tasks_by_id, default=0)
         synthetic_ids = {int(row["id"]): max_task_id + index for index, row in enumerate(unmatched, start=1)}
 
         database = Database(output_db)
         database.initialize()
-        created = True
         with database.transaction(immediate=True) as destination:
-            for task in tasks:
+            for task_id, task in tasks_by_id.items():
                 destination.execute(
                     """
                     INSERT INTO tasks (
@@ -398,7 +474,7 @@ def migrate_legacy_databases(
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'runtime', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        int(task["id"]),
+                        task_id,
                         str(task.get("source_type") or "share"),
                         str(task.get("source_key") or ""),
                         str(task.get("share_code") or ""),
@@ -423,8 +499,8 @@ def migrate_legacy_databases(
                         float(task.get("updated_at") or 0),
                     ),
                 )
-                linked_id = next((sub_id for sub_id, owner in matched.items() if owner == int(task["id"])), None)
-                _write_facts(destination, int(task["id"]), task, submissions_by_id.get(linked_id) if linked_id else None)
+                submission = linked_submissions.get(task_id)
+                _write_facts(destination, task_id, task, submission, matched_submission=submission is not None)
             now = 1.0
             for submission in unmatched:
                 task_id = synthetic_ids[int(submission["id"])]
@@ -640,7 +716,6 @@ def migrate_legacy_databases(
                     now_ts,
                 ),
             )
-        sqlite_foreign_key_check(output_db)
         return MigrationReport(
             source_hashes=source_hashes,
             source_counts=source_counts,
@@ -652,15 +727,6 @@ def migrate_legacy_databases(
             foreign_key_errors=(),
             migration_id=migration_id,
         )
-    except Exception:
-        if created:
-            output_db.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
-                Path(str(output_db) + suffix).unlink(missing_ok=True)
-        raise
-    finally:
-        source.close()
-        submissions_source.close()
 
 
 def report_dict(report: MigrationReport) -> dict[str, Any]:
@@ -672,7 +738,6 @@ def report_dict(report: MigrationReport) -> dict[str, Any]:
 def validate_unified_database(path: str | Path) -> dict[str, Any]:
     database = Database(path)
     database.verify()
-    sqlite_foreign_key_check(database.path)
     connection = database.connect(read_only=True)
     try:
         meta = connection.execute("SELECT version, migration_id FROM schema_meta WHERE id = 1").fetchone()
@@ -697,7 +762,7 @@ def validate_unified_database(path: str | Path) -> dict[str, Any]:
     if int(executable or 0):
         raise MigrationError("legacy_import tasks are executable")
     migration_id = str((run["migration_id"] if run else meta["migration_id"]) or "")
-    write_gate = str(run["write_gate"] if run else "closed")
+    write_gate = str(run["write_gate"] if run else "open")
     return {
         "schema_version": int(meta["version"]),
         "migration_id": migration_id,

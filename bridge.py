@@ -50,6 +50,7 @@ from app.database import Database
 from app.background_jobs import BackgroundJobCoordinator
 from app.cms_updater import CmsVersionChecker, start_cms_version_check_loop
 from app.logging_system import LogHub, configure_logging
+from app.integration_credentials import IntegrationCredentials
 
 from app.config import (
     Config,
@@ -528,6 +529,7 @@ def maybe_start_web_server(
     tmdb_resolver: Any | None = None,
     emby: EmbyClient | None = None,
     openai_classifier: Any | None = None,
+    integration_credentials: IntegrationCredentials | None = None,
 ):
     if not config.web_enabled:
         return None
@@ -579,6 +581,8 @@ def maybe_start_web_server(
         kwargs["emby_client"] = emby
     if openai_classifier is not None:
         kwargs["ai_classifier"] = openai_classifier
+    if integration_credentials is not None:
+        kwargs["integration_credentials"] = integration_credentials
     try:
         starter_parameters = inspect.signature(starter).parameters
         supports_username_auth = (
@@ -661,6 +665,15 @@ def maybe_start_web_server(
         kwargs.pop("cms_guard_container", None)
         kwargs.pop("cms_guard_docker_socket", None)
         kwargs.pop("cms_guard_workflow_mode", None)
+    try:
+        starter_parameters = inspect.signature(starter).parameters
+        supports_integration_credentials = "integration_credentials" in starter_parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in starter_parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_integration_credentials = True
+    if not supports_integration_credentials:
+        kwargs.pop("integration_credentials", None)
     server = starter(task_store, config.web_host, config.web_port, **kwargs)
     LOG.info("v0.2 web admin started host=%s port=%s", config.web_host, config.web_port)
     return server
@@ -680,6 +693,7 @@ def call_maybe_start_web_server(
     tmdb_resolver: Any | None = None,
     emby: EmbyClient | None = None,
     openai_classifier: Any | None = None,
+    integration_credentials: IntegrationCredentials | None = None,
 ):
     try:
         parameters = inspect.signature(maybe_start_web_server).parameters
@@ -708,7 +722,7 @@ def call_maybe_start_web_server(
     supports_background_jobs = supports_keyword("background_jobs")
     supports_log_hub = supports_keyword("log_hub")
     supports_cms_version_checker = supports_keyword("cms_version_checker")
-    if supports_submission_store or supports_quality_automation or supports_hdhive_service or supports_hdhive_scheduler or supports_frontend_dist_path or supports_max_retries or supports_background_jobs or supports_log_hub or supports_cms_version_checker or supports_keyword("tmdb_resolver"):
+    if supports_submission_store or supports_quality_automation or supports_hdhive_service or supports_hdhive_scheduler or supports_frontend_dist_path or supports_max_retries or supports_background_jobs or supports_log_hub or supports_cms_version_checker or supports_keyword("tmdb_resolver") or supports_keyword("integration_credentials"):
         kwargs = {}
         if supports_submission_store:
             kwargs["submission_store"] = submission_store
@@ -732,6 +746,8 @@ def call_maybe_start_web_server(
             kwargs["emby"] = emby
         if supports_keyword("openai_classifier"):
             kwargs["openai_classifier"] = openai_classifier
+        if integration_credentials is not None and supports_keyword("integration_credentials"):
+            kwargs["integration_credentials"] = integration_credentials
         return maybe_start_web_server(config, task_store, **kwargs)
     return maybe_start_web_server(config, task_store)
 
@@ -3085,7 +3101,7 @@ def run_assistant_diagnosis_sweep(
                     session_dir=assistant.assistant_session_dir(task_store),
                     model=assistant.assistant_model(),
                     timeout=assistant.assistant_timeout(),
-                    tools=True,
+                    tools=assistant.tools_enabled(),
                     automation=True,
                 )
                 merged = dict(existing) if isinstance(existing, dict) else {}
@@ -3616,11 +3632,14 @@ def _series_update_target_identity(
         return None
     if str(target_task.claimed_by or "").strip():
         return None
-    submission_id = target_task.submission_id or target_task.metadata.get("submission_id")
-    if submission_id in (None, ""):
-        return None
     try:
-        target_row = store.find_by_id(int(submission_id))
+        if isinstance(store, WorkflowRowAdapter):
+            target_row = store.row_for_task(target_task)
+        else:
+            submission_id = target_task.submission_id or target_task.metadata.get("submission_id")
+            if submission_id in (None, ""):
+                return None
+            target_row = store.find_by_id(int(submission_id))
     except (TypeError, ValueError):
         return None
     if not target_row or str(target_row.get("workflow_mode") or "") != "self_share_sync":
@@ -3745,6 +3764,18 @@ def _start_series_update_from_link_locked(
     if target_identity is None or target_task is None:
         return None, "not_eligible"
     target_row, recognition, title, tmdb_id, category = target_identity
+    if isinstance(store, WorkflowRowAdapter):
+        return store.start_series_update_child(
+            target_task,
+            key,
+            link,
+            str(chat_id or ""),
+            recognition=recognition,
+            title=title,
+            tmdb_id=tmdb_id,
+            category=category,
+            source=source,
+        )
 
     child = task_store.get_or_create_share_task(
         key.share_code,
@@ -4134,6 +4165,7 @@ def handle_task_action_callback(
             "emby": "已加入 Emby 检查队列",
             "restore": "已加入 STRM 恢复队列",
             "reprocess": "已从头重跑",
+            "resume_organizing": result.reason,
         }[task_action]
         telegram.answer_callback_query(callback_id, confirmation, show_alert=False)
         telegram.send_message(chat_id, f"{confirmation}：{format_task_snapshot(updated)}")
@@ -4623,12 +4655,11 @@ def run_forever(
     emby = EmbyClient(config.emby_base_url, config.emby_api_key, config.emby_user_id, timeout=config.http_timeout)
     openai_classifier = OpenAIClassifier(config)
     tmdb_web_resolver = TmdbWebResolver(timeout=min(config.http_timeout, 20))
-    tmdb_resolver = (
-        TmdbApiResolver(config.tmdb_api_key, config.tmdb_bearer_token, timeout=min(config.http_timeout, 20), fallback=tmdb_web_resolver)
-        if config.tmdb_api_key or config.tmdb_bearer_token
-        else tmdb_web_resolver
+    tmdb_resolver = TmdbApiResolver(
+        config.tmdb_api_key, config.tmdb_bearer_token, timeout=min(config.http_timeout, 20), fallback=tmdb_web_resolver
     )
     task_store = create_task_store(config)
+    integration_credentials = IntegrationCredentials(task_store, emby, tmdb_resolver, openai_classifier)
     write_gate = Database(task_store.db_path).write_gate()
     start_runner = write_gate in {"runner_open", "open"}
     start_intake = write_gate == "open"
@@ -4984,6 +5015,7 @@ def run_forever(
         tmdb_resolver=tmdb_resolver,
         emby=emby,
         openai_classifier=openai_classifier,
+        integration_credentials=integration_credentials,
         frontend_dist_path=getattr(config, "frontend_dist_path", "/app/frontend/dist"),
         background_jobs=background_jobs,
         log_hub=log_hub,

@@ -174,7 +174,7 @@ def _dir_fd_path(dir_fd) -> str:
     try:
         import fcntl
 
-        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytearray(1024))
+        raw = fcntl.fcntl(fd, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
         if isinstance(raw, (bytes, bytearray)):
             return raw.split(b"\x00", 1)[0].decode()
     except Exception:

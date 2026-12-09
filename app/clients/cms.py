@@ -225,16 +225,20 @@ class CmsClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.config.http_timeout) as response:
-                return int(getattr(response, "status", response.getcode())) in {200, 206, 302}
+                if response.getcode() in {200, 206, 302}:
+                    return True
+                raise RuntimeError(f"CMS playback probe returned HTTP {response.getcode()}")
         except urllib.error.HTTPError as exc:
-            if exc.code == 302:
+            try:
+                if exc.code == 302:
+                    return True
+                if exc.code in {404, 410}:
+                    return False
+                if exc.code == 500 and "获取分享直连失败" in exc.read(4096).decode("utf-8", "replace"):
+                    raise CmsSharePlaybackUnavailableError("CMS 获取分享直连失败") from exc
+                raise
+            finally:
                 exc.close()
-                return True
-            body = exc.read().decode("utf-8", "replace")
-            exc.close()
-            if exc.code == 500 and "获取分享直连失败" in body:
-                raise CmsSharePlaybackUnavailableError("CMS 获取分享直连失败") from exc
-            raise
 
     def auto_organize_excluded_parent_ids(self) -> set[str]:
         resp = self._authorized("/api/config/auto_organize", method="GET")

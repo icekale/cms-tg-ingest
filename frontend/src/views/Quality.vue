@@ -169,7 +169,7 @@ async function openCleanup(row) {
     // Files whose share is still alive on 115 are NOT pre-checked: deleting them
     // would break playback. Only confirmed-dead shares are pre-selected.
     cleanup.value.checked = (payload.candidates || [])
-      .filter((c) => c.share_state !== 'valid')
+      .filter((c) => c.share_state === 'invalid')
       .map((c) => c.path)
     if (payload.error) cleanup.value.error = payload.error
   } catch (err) {
@@ -204,6 +204,9 @@ const CLEANUP_SKIP_REASONS = {
   became_direct: '已变为直链',
   share_became_live: '分享已有任务引用',
   share_still_alive: '分享在 115 仍有效（被保护）',
+  share_state_unknown: '分享状态未知，已保留文件',
+  direct_not_confirmed: '直链复查未确认失效，已保留文件',
+  operation_not_started: '未取得清理操作，文件已保留',
   unlink_failed: '删除失败',
 }
 
@@ -326,16 +329,13 @@ onMounted(load)
       <div class="form-actions"><n-button @click="cleanup.show = false">关闭</n-button></div>
     </template>
     <template v-else-if="cleanup.candidates.length">
-      <p class="muted">以下 STRM 引用了已无存活任务引用的分享码。分享仍在 115 的默认不勾选（删除会断链）；已失效的默认勾选。</p>
+      <p class="muted">以下 STRM 引用了已无存活任务引用的分享码。默认勾选已确认失效的文件。删除前会再次检查播放链接。</p>
       <n-checkbox-group v-model:value="cleanup.checked" style="max-height: 320px; overflow: auto">
-        <n-checkbox v-for="c in cleanup.candidates" :key="c.path" :value="c.path" :title="c.path">
+        <n-checkbox v-for="c in cleanup.candidates" :key="c.path" :value="c.path" :title="c.path" :disabled="c.share_state !== 'invalid'">
           <span :class="{ 'alive-share': c.share_state === 'valid' }">{{ cleanupFileName(c.path) }}</span>
           <n-tag size="small" :type="cleanupShareTag(c.share_state).type" style="margin-left: 6px">{{ cleanupShareTag(c.share_state).label }}</n-tag>
         </n-checkbox>
       </n-checkbox-group>
-      <p v-if="cleanup.candidates.some((c) => c.share_state === 'valid')" class="muted">
-        提示：{{ cleanup.candidates.filter((c) => c.share_state === 'valid').length }} 个文件的分享在 115 仍有效，如需删除请在下方勾选（执行时会再次验证）。
-      </p>
       <div class="form-actions">
         <n-popconfirm :disabled="!cleanup.checked.length" @positive-click="runCleanup">
           <template #trigger>

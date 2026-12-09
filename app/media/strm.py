@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from app.config import DEFAULT_OWN_SHARE_RECEIVE_CODE, MoveConfig, MovePlan, SelfShareConfig, is_relative_to, is_under_any_root, safe_resolve
 from app.task_store import command_key
+from app.media.intake_identity import is_season_folder_name
 from app.media.classify import (
     candidate_tokens,
     explicit_task_tmdb_id,
@@ -37,9 +41,14 @@ def _restore_sync_is_waiting(row: dict[str, Any], now: float | None = None) -> b
     if str(row.get("workflow_phase") or "") != "restore_share_sync_submitted":
         return False
     try:
-        submitted_at = float(row.get("updated_at") or 0)
+        submitted_at = float(row.get("restore_sync_claimed_at") or 0)
     except (TypeError, ValueError):
         submitted_at = 0
+    if submitted_at <= 0:
+        try:
+            submitted_at = float(row.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            submitted_at = 0
     current_time = time.time() if now is None else float(now)
     return current_time - submitted_at < SELF_SHARE_RESTORE_SYNC_RETRY_SECONDS
 
@@ -192,29 +201,35 @@ def find_strm_source_dir(config: MoveConfig, recognition: dict[str, Any], share_
     tokens = candidate_tokens(recognition, share_name)
     if not tokens:
         return None
-    matches: list[tuple[int, int, float, Path]] = []
-    for root in config.source_roots:
-        root = safe_resolve(root)
-        if not root.exists():
-            continue
-        for dir_path in directories_with_strm(root):
-            name_norm = normalize_text(dir_path.name)
-            full_norm = normalize_text(str(dir_path))
-            name_match = any(token in name_norm for token in tokens)
-            full_match = any(token in full_norm for token in tokens)
-            if not name_match and not full_match:
-                continue
-            score = 2 if name_match else 1
-            depth = -len(dir_path.relative_to(root).parts)
-            try:
-                mtime = dir_path.stat().st_mtime
-            except OSError:
-                mtime = 0
-            matches.append((score, depth, mtime, dir_path))
-    if not matches:
-        return None
-    matches.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return safe_resolve(matches[0][3])
+    expected_tmdb = explicit_task_tmdb_id(recognition, share_name=share_name) or expected_task_tmdb_id(recognition)
+    matches: dict[Path, tuple[int, int, float]] = {}
+    for root in dict.fromkeys(map(safe_resolve, config.source_roots)):
+        for directory in directories_with_strm(root):
+            # A season (or disc below a season) belongs to its show. Non-season
+            # folders retain their own name, even under nested CMS categories.
+            parts = directory.relative_to(root).parts
+            media = directory
+            for index, part in enumerate(parts):
+                if is_season_folder_name(part) or re.fullmatch(r"S\d{1,3}", part, re.I):
+                    media = root.joinpath(*parts[:index])
+                    break
+            name = normalize_text(media.name)
+            score = 0
+            if expected_tmdb and extract_tmdb_id_from_name(media.name) == expected_tmdb:
+                score = 3
+            elif any(token in name for token in tokens):
+                score = 2
+            elif media != root and any(token in normalize_text(str(media)) for token in tokens):
+                score = 1
+            if score:
+                try:
+                    mtime = directory.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                rank = (score, -len(media.relative_to(root).parts), mtime)
+                if media not in matches or rank > matches[media]:
+                    matches[media] = rank
+    return max(matches, key=lambda directory: matches[directory]) if matches else None
 
 
 def find_recent_library_strm_source_dir(
@@ -227,56 +242,39 @@ def find_recent_library_strm_source_dir(
         since = float(row.get("created_at") or row.get("updated_at") or 0) - 60
     except (TypeError, ValueError):
         since = 0
+    expected_tmdb = explicit_task_tmdb_id(recognition, row, share_name) or expected_task_tmdb_id(recognition, row)
     tokens = candidate_tokens(recognition, share_name)
-    candidates: dict[Path, tuple[str, float, bool]] = {}
-    for root in config.library_roots.values():
-        root = safe_resolve(root)
-        if not root.exists():
-            continue
-        # One walk per root collects both the directory list and the set of
-        # directories that contain .strm files, replacing the previous
-        # per-directory re-walk (has_strm_file) that made this O(N^2).
-        all_dirs: list[Path] = []
-        strm_dirs: set[Path] = set()
-        try:
-            for base, _dirnames, filenames in os.walk(root, followlinks=False):
-                base_path = Path(base)
-                if base_path != root:
-                    all_dirs.append(base_path)
-                if any(name.lower().endswith(".strm") for name in filenames):
-                    strm_dirs.add(base_path)
-        except OSError:
-            continue
-        if not strm_dirs:
-            continue
-        for path in all_dirs:
-            try:
-                if path.stat().st_mtime < since:
-                    continue
-            except OSError:
-                continue
+    if not tokens and not expected_tmdb:
+        return None
+    roots = list(dict.fromkeys(map(safe_resolve, config.library_roots.values())))
+    recent: set[Path] = set()
+    with_strm: dict[Path, str] = {}
+    scan_roots = [root for root in roots if not any(
+        root != other and is_relative_to(root, other) for other in roots
+    )]
+    for root in scan_roots:
+        for base, _dirs, files in os.walk(root, followlinks=False):
+            path = Path(base)
             media = library_media_root_for_path(path, config)
             if not media:
                 continue
             media_root, category = media
-            if not any(
-                strm_dir == media_root or strm_dir.is_relative_to(media_root)
-                for strm_dir in strm_dirs
-            ):
-                continue
-            mtime = newest_mtime(media_root)
-            name_norm = normalize_text(str(media_root))
-            token_match = bool(tokens and any(token in name_norm for token in tokens))
-            old = candidates.get(media_root)
-            if not old or mtime > old[1] or token_match:
-                candidates[media_root] = (category, mtime, token_match)
-    if not candidates:
-        return None
-    token_matches = [(path, data) for path, data in candidates.items() if data[2]]
-    if len(token_matches) != 1:
-        return None
-    path, (category, _mtime, _token_match) = token_matches[0]
-    return safe_resolve(path), category
+            if any(name.lower().endswith(".strm") for name in files):
+                with_strm.setdefault(media_root, category)
+            if media_root not in recent:
+                try:
+                    if path.stat().st_mtime >= since:
+                        recent.add(media_root)
+                except OSError:
+                    continue
+    # Only directory mtimes govern recency. A media root's recursive file
+    # mtime was never a tie-breaker: more than one match must remain ambiguous.
+    candidates = with_strm.keys() & recent
+    exact = [media for media in candidates if expected_tmdb and extract_tmdb_id_from_name(media.name) == expected_tmdb]
+    matches = exact or [media for media in candidates if any(token in normalize_text(media.name) for token in tokens)]
+    if len(matches) == 1:
+        return matches[0], with_strm[matches[0]]
+    return None
 
 
 def category_from_existing_library_match(
@@ -402,31 +400,22 @@ def validate_self_share_strm_source(source: Path, row: dict[str, Any]) -> str:
             return f"任务 TMDB {explicit_tmdb} 与文件夹 TMDB {folder_tmdb or '未知'} 不一致，阻止移动 STRM"
     if expected_tmdb and folder_tmdb and expected_tmdb != folder_tmdb:
         return f"任务 TMDB {expected_tmdb} 与文件夹 TMDB {folder_tmdb} 不一致，阻止移动 STRM"
-    own_share_code = str(row.get("own_share_code") or "").strip()
-    if not own_share_code:
+    expected_marker = _self_share_marker(row)
+    if not expected_marker:
         return "等待自有分享码，暂不移动 STRM"
-    receive_code = str(row.get("own_share_receive_code") or DEFAULT_OWN_SHARE_RECEIVE_CODE).strip() or DEFAULT_OWN_SHARE_RECEIVE_CODE
-    expected_marker = f"/s/{own_share_code}_{receive_code}_"
-    matched_any = False
+    matched = False
     first_issue = ""
     for path in sorted(iter_strm_files(source)):
-        issue = validate_self_share_strm_file(path, expected_marker)
-        if not issue:
-            matched_any = True
-            continue
-        if "/d/" in issue:
+        kind, issue = _self_share_file_status(path, expected_marker)
+        if kind == "direct":
             return issue
-        if not first_issue:
+        if kind == "current":
+            matched = True
+        elif not first_issue:
             first_issue = issue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        if re.search(r"/s/[A-Za-z0-9]+_[A-Za-z0-9]*_", text):
-            continue
-    if matched_any:
-        return ""
-    return first_issue or ""
+    # Keep legacy coexistence behavior: unrelated STRMs may remain alongside a
+    # current share, but a direct URL in the incoming tree always blocks merge.
+    return "" if matched else first_issue
 
 
 def _canonical_manifest_tmdb_id(row: dict[str, Any]) -> str:
@@ -439,16 +428,27 @@ def _canonical_manifest_tmdb_id(row: dict[str, Any]) -> str:
     return str(manifest.get("tmdb_id") or extract_tmdb_id_from_name(str(manifest.get("root_name") or "")) or "").strip()
 
 
-def validate_self_share_strm_file(path: Path, expected_marker: str) -> str:
+def _self_share_marker(row: dict[str, Any]) -> str:
+    code = str(row.get("own_share_code") or "").strip()
+    receive = str(row.get("own_share_receive_code") or "").strip() or DEFAULT_OWN_SHARE_RECEIVE_CODE
+    return f"/s/{code}_{receive}_" if code else ""
+
+
+def _self_share_file_status(path: Path, expected_marker: str) -> tuple[str, str]:
     try:
         text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return f"无法读取 STRM：{path}"
+        return "unreadable", f"无法读取 STRM：{path}"
     if "/d/" in text:
-        return f"发现直链 STRM：{path}"
-    if expected_marker not in text:
-        return f"STRM 不是预期的分享链接：{path}"
-    return ""
+        return "direct", f"发现直链 STRM：{path}"
+    if expected_marker and expected_marker in text:
+        return "current", ""
+    kind = "other" if re.search(r"/s/[A-Za-z0-9]+_[A-Za-z0-9]*_", text) else "invalid"
+    return kind, f"STRM 不是预期的分享链接：{path}"
+
+
+def validate_self_share_strm_file(path: Path, expected_marker: str) -> str:
+    return _self_share_file_status(path, expected_marker)[1]
 
 
 def _validate_self_share_strm_directory_tmdb(
@@ -485,14 +485,12 @@ def validate_self_share_strm_destination(
     )
     if directory_issue:
         return directory_issue
-    own_share_code = str(row.get("own_share_code") or "").strip()
-    if not own_share_code:
+    expected_marker = _self_share_marker(row)
+    if not expected_marker:
         return "等待自有分享码，暂不确认目标 STRM"
-    receive_code = str(row.get("own_share_receive_code") or DEFAULT_OWN_SHARE_RECEIVE_CODE).strip() or DEFAULT_OWN_SHARE_RECEIVE_CODE
-    expected_marker = f"/s/{own_share_code}_{receive_code}_"
     if required_relative_path:
         relative = Path(required_relative_path)
-        if relative.is_absolute() or ".." in relative.parts:
+        if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() != ".strm":
             return "单集 STRM 相对路径无效"
         target = safe_resolve(destination / relative)
         if not is_relative_to(target, destination) or not target.is_file():
@@ -501,6 +499,121 @@ def validate_self_share_strm_destination(
     if not has_strm_file(destination):
         return "目标目录不包含 STRM 文件"
     return validate_self_share_strm_source(destination, row)
+
+
+def _owned_playback_url(text: str, marker: str) -> bool:
+    # Only the playback route identifies the owner. A filename or query value
+    # that happens to contain the marker is not proof of STRM ownership.
+    text = text.strip()
+    if not text or len(text.splitlines()) != 1:
+        return False
+    try:
+        url = urlsplit(text)
+    except ValueError:
+        return False
+    if url.scheme or url.netloc:
+        if url.scheme not in {"http", "https"} or not url.netloc:
+            return False
+    elif not text.startswith("/"):
+        return False
+    # CMS can be deployed under a URL prefix. Only the identity segment
+    # immediately after the /s/ route proves ownership.
+    parts = url.path.split("/")
+    if parts.count("s") != 1 or "d" in parts:
+        return False
+    route = parts.index("s")
+    identity = parts[route + 1] if route + 1 < len(parts) else ""
+    return identity.startswith(marker.removeprefix("/s/")) and len(identity) > len(marker) - len("/s/")
+
+
+def remove_invalid_share_strms(
+    dest: Path,
+    facts: dict[str, Any],
+    *,
+    library_roots: Iterable[str | Path] | None = None,
+) -> int:
+    """Remove this share's STRMs below a media dir; keep the library root itself."""
+    dest = Path(dest).expanduser()
+    if not dest.is_absolute() or dest == Path(dest.anchor) or ".." in dest.parts:
+        raise UnsafeMediaPathError(f"invalid-share destination must be an absolute media directory: {dest}")
+    configured_roots = [Path(root).expanduser().absolute() for root in library_roots or ()]
+    resolved_roots = [safe_resolve(root) for root in configured_roots]
+    resolved_dest = safe_resolve(dest)
+    if resolved_roots and not any(
+        is_relative_to(resolved_dest, root) and resolved_dest != root for root in resolved_roots
+    ):
+        raise UnsafeMediaPathError(f"invalid-share destination must be below a configured library root: {dest}")
+    facts_dest = str(facts.get("dest_path") or "").strip()
+    if not facts_dest:
+        raise ValueError("invalid-share cleanup requires the task destination path")
+    if safe_resolve(Path(facts_dest)) != safe_resolve(dest):
+        raise UnsafeMediaPathError(f"destination does not match task facts: {dest}")
+    code = str(facts.get("own_share_code") or "").strip()
+    receive = str(facts.get("own_share_receive_code") or "").strip()
+    if not all(re.fullmatch(r"[A-Za-z0-9-]+", value) for value in (code, receive)):
+        raise ValueError("invalid-share cleanup requires an unambiguous share code and extraction code")
+    marker = f"/s/{code}_{receive}_"
+    try:
+        original = dest.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(original.st_mode):
+        raise UnsafeMediaPathError(f"invalid-share destination is not a real directory: {dest}")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(resolved_dest, directory_flags)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise UnsafeMediaPathError(f"invalid-share destination is not a real directory: {dest}") from exc
+        raise
+    if not os.path.samestat(original, os.fstat(root_fd)):
+        os.close(root_fd)
+        raise UnsafeMediaPathError(f"invalid-share destination changed during open: {dest}")
+
+    def raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    removed = 0
+    changed_dirs: set[Path] = set()
+    try:
+        for base, dirnames, filenames, dir_fd in os.fwalk(
+            ".", dir_fd=root_fd, topdown=False, follow_symlinks=False, onerror=raise_walk_error
+        ):
+            directory = Path(base)
+            for child in dirnames:
+                if directory / child in changed_dirs:
+                    try:
+                        os.rmdir(child, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                            raise
+                    else:
+                        changed_dirs.add(directory)
+            for name in filenames:
+                if Path(name).suffix.lower() != ".strm":
+                    continue
+                before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(before.st_mode):
+                    continue
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(name, flags, dir_fd=dir_fd)
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not os.path.samestat(opened, before):
+                        raise OSError(errno.ELOOP, "STRM changed during invalid-share cleanup", name)
+                    if not _owned_playback_url(stream.read(), marker):
+                        continue
+                current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not os.path.samestat(current, before) or current.st_ctime_ns != before.st_ctime_ns:
+                    raise OSError(errno.EBUSY, "STRM changed during invalid-share cleanup", name)
+                os.unlink(name, dir_fd=dir_fd)
+                changed_dirs.add(directory)
+                removed += 1
+        return removed
+    finally:
+        os.close(root_fd)
 
 
 def remove_direct_strm_files(path: Path) -> int:
@@ -745,36 +858,22 @@ def validate_self_share_strm_merge(source: Path, destination: Path, row: dict[st
     directory_issue = _validate_self_share_strm_directory_tmdb(destination, row)
     if directory_issue:
         return directory_issue
-    own_share_code = str(row.get("own_share_code") or "").strip()
-    if not own_share_code:
-        return "等待自有分享码，暂不移动 STRM"
-    receive_code = str(row.get("own_share_receive_code") or DEFAULT_OWN_SHARE_RECEIVE_CODE).strip() or DEFAULT_OWN_SHARE_RECEIVE_CODE
-    expected_marker = f"/s/{own_share_code}_{receive_code}_"
-    source_has_expected = False
-    for source_file in iter_strm_files(source):
-        if not validate_self_share_strm_file(source_file, expected_marker):
-            source_has_expected = True
-            break
-    if not source_has_expected:
-        first = next(iter(iter_strm_files(source)), source)
-        return f"STRM 不是预期的分享链接：{first}"
+    source_issue = validate_self_share_strm_source(source, row)
+    if source_issue:
+        return source_issue
+    if not source.is_dir():
+        return "STRM 源目录不存在"
+    expected_marker = _self_share_marker(row)
     for existing in iter_strm_files(destination):
         relative = existing.relative_to(destination)
         replacement = safe_resolve(source / relative)
         if is_relative_to(replacement, source) and replacement.is_file():
             continue
-        issue = validate_self_share_strm_file(existing, expected_marker)
-        if not issue:
-            continue
-        if "/d/" in issue or "直链" in issue:
-            continue
-        try:
-            text = existing.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        kind, issue = _self_share_file_status(existing, expected_marker)
+        # Only the incoming tree must be direct-free. Unrelated destination
+        # episodes (including direct links) are left untouched by the merge.
+        if kind not in {"current", "other", "direct"}:
             return issue
-        if re.search(r"/s/[A-Za-z0-9]+_[A-Za-z0-9]*_", text):
-            continue
-        return issue
     return ""
 
 
@@ -825,28 +924,19 @@ def merge_self_share_strm_folder(
                     category_final=plan.category,
                     error=path_issue,
                 ) or row
-        issue = validate_self_share_strm_source(source, row)
-        if issue:
-            return store.update_move(
-                int(row["id"]),
-                "error",
-                source_path=str(source),
-                dest_path=str(dest),
-                category_final=plan.category,
-                error=issue,
-            ) or row
-        issue = ""
+        issue = (validate_self_share_strm_merge(source, dest, row) if dest.exists()
+                 else validate_self_share_strm_source(source, row))
         relative = None
-        if str(row.get("workflow_mode") or "") == "self_share_sync" and required_relative_path:
+        if not issue and str(row.get("workflow_mode") or "") == "self_share_sync" and required_relative_path:
             relative = Path(required_relative_path)
-            if relative.is_absolute() or ".." in relative.parts:
+            if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() != ".strm":
                 issue = "单集 STRM 相对路径无效"
             else:
                 source_target = safe_resolve(source / relative)
                 if not is_relative_to(source_target, source) or not source_target.is_file():
                     issue = f"源自有分享 STRM 不存在：{relative}"
-        if not issue and str(row.get("workflow_mode") or "") == "self_share_sync" and dest.exists():
-            issue = validate_self_share_strm_merge(source, dest, row)
+                else:
+                    issue = validate_self_share_strm_file(source_target, _self_share_marker(row))
         if issue:
             return store.update_move(
                 int(row["id"]),
@@ -1246,6 +1336,7 @@ def find_stranded_self_share_moves(store: Any, move_config: MoveConfig, limit: i
                 "source_path": str(source),
                 "expected_destination": str(dest or ""),
                 "canonical_name": name,
+                "generation": float(facts.get("updated_at") or 0),
             }
         )
     return found
@@ -1259,11 +1350,12 @@ def enqueue_stranded_self_share_repairs(store: Any, move_config: MoveConfig, lim
     for item in find_stranded_self_share_moves(store, move_config, limit=limit):
         task_id = int(item["task_id"])
         dest = str(item.get("expected_destination") or "")
+        generation = item.get("generation") or 0
         enqueue(
             task_id,
             "repair_move",
-            {"expected_destination": dest},
-            idempotency_key=command_key("repair-move", task_id, dest),
+            {"expected_destination": dest, "generation": generation},
+            idempotency_key=command_key("repair-move", task_id, dest, generation),
             actor="maintenance",
             source="stranded-move",
         )
@@ -1280,7 +1372,13 @@ def find_missing_self_share_library_folders(store: Any, limit: int = 50) -> list
         dest = str(facts.get("dest_path") or facts.get("validated_dest_path") or "")
         if not dest or Path(dest).exists():
             continue
-        found.append({"task_id": int(facts["id"]), "expected_destination": dest})
+        found.append(
+            {
+                "task_id": int(facts["id"]),
+                "expected_destination": dest,
+                "generation": float(facts.get("updated_at") or 0),
+            }
+        )
     return found
 
 
@@ -1292,11 +1390,12 @@ def enqueue_missing_self_share_restores(store: Any, limit: int = 50) -> int:
     for item in find_missing_self_share_library_folders(store, limit=limit):
         task_id = int(item["task_id"])
         dest = str(item.get("expected_destination") or "")
+        generation = item.get("generation") or 0
         enqueue(
             task_id,
             "restore",
-            {"target_stage": "moved", "message": "自动恢复缺失媒体库 STRM"},
-            idempotency_key=command_key("restore", task_id, dest),
+            {"target_stage": "moved", "message": "自动恢复缺失媒体库 STRM", "generation": generation},
+            idempotency_key=command_key("restore", task_id, dest, generation),
             actor="maintenance",
             source="missing-library",
         )

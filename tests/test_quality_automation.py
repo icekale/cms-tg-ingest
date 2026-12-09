@@ -11,6 +11,7 @@ from threading import Barrier, Event, Lock
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from app.clients.p115 import P115ShareUnavailableError
 from app.config import Config
 from app.models import StageResult, TaskStage, TaskStatus
 from app.task_runner import TaskRunner
@@ -1367,6 +1368,7 @@ class QualityStrmCleanupTests(unittest.TestCase):
             quality_strm_cleanup_enabled=True,
         )
         service = QualityAutomation(TaskStore(Path(tmp) / "tasks.db"), config, allowed_roots=[library])
+        service.share_inspector = Mock(side_effect=P115ShareUnavailableError("分享已失效"))
         return service, library
 
     @staticmethod
@@ -1636,24 +1638,89 @@ class QualityStrmCleanupTests(unittest.TestCase):
             self.assertEqual(len(allowed["removed"]), 1)
             self.assertFalse((dest / "dead.strm").exists())
 
-    def test_cleanup_without_inspector_deletes_as_before(self):
+    def test_cleanup_preserves_unknown_share_even_with_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, library = self.make_service(tmp)
-            service.share_inspector = None
             dest = library / "episode"
             self.write_strm(dest, "dead.strm", "https://cms/s/deadC_1212_dead.mkv")
             task = self.add_task(service.store, "episode", dest, own_share_code="ownA")
 
-            result = service.cleanup_stale_strm(task.id, [str(dest / "dead.strm")], actor="tester")
+            for inspector in (None, Mock(side_effect=TimeoutError("timed out"))):
+                service.share_inspector = inspector
+                self.assertEqual(service.stale_strm_candidates(task, check_shares=True)[0]["share_state"], "unknown")
+                for override in (False, True):
+                    result = service.cleanup_stale_strm(task.id, [str(dest / "dead.strm")], allow_alive=override)
+                    self.assertEqual(result["removed"], [])
+                    self.assertEqual(result["skipped"][0]["reason"], "share_state_unknown")
+                    self.assertTrue((dest / "dead.strm").exists())
 
+    def test_cleanup_checks_all_share_identities_even_for_an_alive_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, library = self.make_service(tmp)
+            dest = library / "show"
+            path = dest / "mixed.strm"
+            self.write_strm(dest, path.name, "https://cms/s/old_1111_a.mkv\nhttps://cms/s/old_2222_b.mkv")
+            task = self.add_task(service.store, "mixed", dest)
+            service.share_inspector = Mock(side_effect=[{"share_state": "1"}, TimeoutError()])
+            result = service.cleanup_stale_strm(task.id, [str(path)], allow_alive=True)
+            self.assertEqual(result["skipped"][0]["reason"], "share_state_unknown")
+            self.assertEqual([call.args for call in service.share_inspector.call_args_list], [("old", "1111"), ("old", "2222")])
+            self.assertTrue(path.exists())
+
+    def test_recovered_or_inconclusive_direct_probe_preserves_file_and_clears_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, library = self.make_service(tmp)
+            dest = library / "show"
+            path = (dest / "direct.strm").resolve()
+            self.write_strm(dest, path.name, "https://cms/d/reused.mkv")
+            task = self.add_task(service.store, "direct", dest)
+            issue = QualityIssue("direct_strm", "direct", str(path), task.id)
+            for response in (True, None, 0, TimeoutError()):
+                with self.subTest(response=response):
+                    service.store.patch_metadata(task.id, {"quality_dead_direct": json.dumps({str(path): time.time()})})
+                    service.strm_url_probe = Mock(side_effect=response) if isinstance(response, Exception) else Mock(return_value=response)
+                    result = service.cleanup_stale_strm(task.id, [str(path)])
+                    self.assertEqual(result["skipped"][0]["reason"], "direct_not_confirmed")
+                    self.assertTrue(path.exists())
+                    current = service.store.find_task(task.id)
+                    self.assertEqual(service._probe_direct_strm_issues(current, [issue]), [issue])
+                    self.assertEqual(service.stale_strm_candidates(service.store.find_task(task.id)), [])
+
+    def test_cleanup_keeps_replacement_and_requires_started_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, library = self.make_service(tmp)
+            dest = library / "show"
+            path = dest / "episode.strm"
+            self.write_strm(dest, path.name, "https://cms/s/old_1111_ep.mkv")
+            task = self.add_task(service.store, "show", dest)
+            with patch.object(service.store, "start_operation", return_value=None):
+                skipped = service.cleanup_stale_strm(task.id, [str(path)])["skipped"]
+                self.assertEqual(skipped[0]["reason"], "operation_not_started")
+            self.assertTrue(path.exists())
+
+            def replace_during_check(_code, _receive):
+                path.write_text("https://cms/s/new_2222_ep.mkv", encoding="utf-8")
+                return {"share_state": "6"}
+
+            service.share_inspector = replace_during_check
+            skipped = service.cleanup_stale_strm(task.id, [str(path)])["skipped"]
+            self.assertEqual(skipped[0]["reason"], "path_changed")
+            self.assertEqual(path.read_text(encoding="utf-8"), "https://cms/s/new_2222_ep.mkv")
+
+    def test_failed_rescan_keeps_manual_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service, library = self.make_service(tmp)
+            dest = library / "show"
+            path = dest / "episode.strm"
+            self.write_strm(dest, path.name, "https://cms/s/old_1111_ep.mkv")
+            task = self.add_task(service.store, "show", dest, quality_manual_status="manual_required")
+            with patch("app.quality_automation.scan_task_quality", side_effect=OSError("read failed")):
+                result = service.cleanup_stale_strm(task.id, [str(path)])
             self.assertEqual(len(result["removed"]), 1)
+            self.assertFalse(result["resumed"])
+            self.assertEqual(service.store.quality_state(task.id)["quality_manual_status"], "manual_required")
 
     def test_probe_direct_strm_upgrades_dead_links(self):
-        probe_results = {"alive": True, "dead": False}
-
-        def fake_probe(url):
-            return probe_results[url.split("/s/")[-1].split("/")[0]] if "/s/" in url else probe_results["dead"]
-
         with tempfile.TemporaryDirectory() as tmp:
             service, library = self.make_service(tmp)
             service.strm_url_probe = lambda url: "dead" not in url
@@ -1694,6 +1761,7 @@ class QualityStrmCleanupTests(unittest.TestCase):
             self.write_strm(dest, "deadlink.strm", "http://cms/d/dead.mkv")
             task = self.add_task(service.store, "episode", dest, own_share_code="ownA")
             dead_path = str((dest / "deadlink.strm").resolve())
+            service.strm_url_probe = lambda _url: False
             # Simulate a previously confirmed dead direct link.
             service.store.update_quality_state(
                 task.id,
@@ -2380,35 +2448,31 @@ class QualityRepairExecutionTests(unittest.TestCase):
             task = self.add_task(service.store, "attempts", destination, own_share_receive_code="1212")
             issue = QualityIssue("direct_strm", "direct", str(destination / "movie.strm"), task.id)
 
-            first = service._plan([task], [issue])[0]
-            self.assertEqual(service.execute_plan(first, "attempt-one").execution_status, "queued")
+            class CompleteStage:
+                def run_stage(self, _task):
+                    return StageResult.complete("done")
 
-            service.store.patch_metadata(
-                task.id,
-                {
-                    "dest_path": str(destination),
-                    "own_share_code": "own",
-                    "own_share_receive_code": "1212",
-                    "quality_next_eligible_at": 0,
-                },
-            )
-            current = service.store.find_task(task.id)
-            second = service._plan([current], [issue])[0]
-            self.assertEqual(service.execute_plan(second, "attempt-two").execution_status, "queued")
+            runner = TaskRunner(service.store, CompleteStage(), worker_id="quality-test")
+            for attempt in (1, 2):
+                current = service.store.find_task(task.id)
+                plan = service._plan([current], [issue])[0]
+                result = service.execute_plan(plan, f"attempt-{attempt}")
+                self.assertEqual(result.execution_status, "queued")
+                drain_task_commands(service.store)
+                self.assertEqual(service.store.find_task(task.id).current_stage, TaskStage.RECEIVED)
+                # Finish the repair through the stage that releases the quality queue slot.
+                service.store.enqueue_task(task.id, TaskStage.CLEANED, next_run_at=0, metadata_patch={
+                    "dest_path": str(destination), "own_share_code": "own", "own_share_receive_code": "1212",
+                })
+                self.assertTrue(runner.run_once())
+                completed = service.store.find_task(task.id)
+                self.assertFalse(completed.metadata.get("quality_repair_queued"))
+                self.assertEqual(completed.metadata["quality_repair_attempts"], attempt)
 
-            service.store.patch_metadata(
-                task.id,
-                {
-                    "dest_path": str(destination),
-                    "own_share_code": "own",
-                    "own_share_receive_code": "1212",
-                    "quality_next_eligible_at": 0,
-                },
-            )
-            current = service.store.find_task(task.id)
-            third = service._plan([current], [issue])[0]
-
-            self.assertEqual(third.reason, "manual_required")
+            self.assertEqual(service._plan([completed], [issue])[0].reason, "manual_required")
+            with service.store._connection() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM task_commands WHERE status = 'completed'").fetchone()[0]
+            self.assertEqual(count, 2)
 
 
 class QualityAutoRecheckTests(unittest.TestCase):
@@ -2829,6 +2893,12 @@ class QualityAutoRestoreTests(unittest.TestCase):
 
 
 class QualityScanPerformanceTests(unittest.TestCase):
+    def test_missing_destination_never_walks_working_directory(self):
+        with patch("app.quality_automation.os.walk") as walk:
+            for path in ("", "  "):
+                self.assertIsNone(QualityAutomation._directory_fingerprint(path))
+            walk.assert_not_called()
+
     def make_service(self, tmp):
         library = Path(tmp) / "library"
         library.mkdir(parents=True)

@@ -45,7 +45,7 @@ def _open_store() -> TaskStore:
     if not Path(db_path).exists():
         print(json.dumps({"error": f"database not found: {db_path}"}))
         raise SystemExit(1)
-    return TaskStore(db_path)
+    return TaskStore(db_path, readonly=True)
 
 
 def _brief(task) -> dict:
@@ -61,10 +61,10 @@ def _brief(task) -> dict:
 
 def cmd_tasks(args) -> None:
     store = _open_store()
-    tasks = store.list_recent_tasks(limit=min(max(args.limit, 1), 200))
-    if args.status:
-        wanted = args.status.lower()
-        tasks = [t for t in tasks if str(getattr(t.status, "value", t.status)).lower() == wanted]
+    tasks = store.list_recent_tasks(
+        limit=min(max(args.limit, 1), 200),
+        status=str(args.status or "").lower(),
+    )
     print(json.dumps({"count": len(tasks), "tasks": [_brief(t) for t in tasks]}, ensure_ascii=False))
 
 

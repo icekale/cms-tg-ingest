@@ -23,63 +23,30 @@ MARKER_DIRECT="STRM-GUARD direct-strm-suppressor installed on"
 MARKER_OS="STRM-GUARD os-level delete-protect installed on"
 SSH_TARGET="${1:-}"
 
+# Validate the name/ID before interpolating it into any remote shell command.
+[[ "$CONTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo 'FAIL: 容器名格式错误'; exit 1; }
 run_on_host() {
     if [[ -n "$SSH_TARGET" ]]; then
-        ssh -o BatchMode=yes -o ConnectTimeout=5 "$SSH_TARGET" "$1"
+        ssh -o BatchMode=yes -o ConnectTimeout=5 -- "$SSH_TARGET" "$1"
     else
         bash -c "$1"
     fi
 }
 
-echo "==> 检查容器: $CONTAINER"
-echo "==> 目标: ${SSH_TARGET:-本机}"
-
-if ! run_on_host "docker ps --format '{{.Names}}' | grep -qx '$CONTAINER'"; then
-    echo "FAIL: 容器 $CONTAINER 未运行（检查容器名或 CMS_CONTAINER 环境变量）"
+echo "==> 检查容器: $CONTAINER (${SSH_TARGET:-本机})"
+if ! started=$(run_on_host "docker inspect --format '{{if .State.Running}}{{.State.StartedAt}}{{end}}' '$CONTAINER'") || [[ -z "$started" ]]; then
+    echo "FAIL: 容器 $CONTAINER 未运行"
     exit 1
 fi
-
-check_markers() {
-    local logs
-    logs="$(run_on_host "docker logs $CONTAINER 2>&1")"
-    local ok=0
-    if printf '%s' "$logs" | grep -qF "$MARKER_DELETE"; then
-        echo "  [OK] 删除守卫已安装"
-    else
-        echo "  [MISS] 删除守卫标记缺失: $MARKER_DELETE"
-        ok=1
+[[ "$started" =~ ^[0-9TZtz.:+-]+$ ]] || { echo 'FAIL: 容器启动时间无效'; exit 1; }
+# Only the current boot's markers count. A previous successful boot could mask a broken guard.
+for ((i=0; i<=45; i++)); do
+    if logs=$(run_on_host "docker logs --since '$started' '$CONTAINER' 2>&1") &&
+        [[ "$logs" == *"$MARKER_DELETE"* && "$logs" == *"$MARKER_DIRECT"* && "$logs" == *"$MARKER_OS"* ]]; then
+        echo "PASS: STRM 守卫全部安装"
+        exit 0
     fi
-    if printf '%s' "$logs" | grep -qF "$MARKER_DIRECT"; then
-        echo "  [OK] 直链拦截守卫已安装"
-    else
-        echo "  [MISS] 直链拦截守卫标记缺失: $MARKER_DIRECT"
-        ok=1
-    fi
-    if printf '%s' "$logs" | grep -qF "$MARKER_OS"; then
-        echo "  [OK] os 级删除兜底守卫已安装"
-    else
-        echo "  [MISS] os 级删除兜底守卫标记缺失: $MARKER_OS"
-        ok=1
-    fi
-    return $ok
-}
-
-if check_markers; then
-    echo "PASS: STRM 守卫全部安装"
-    run_on_host "docker logs $CONTAINER 2>&1 | grep -F 'STRM-GUARD' | tail -3"
-    exit 0
-fi
-
-# 兜底：容器刚重启，守卫 worker 可能还在等模块加载（最多 10 分钟）
-# 等待 90 秒覆盖 CMS 冷启动 + sitecustomize worker 安装窗口，避免边缘情况下误报。
-echo "WARN: 日志中暂无守卫标记，等待 worker 轮询（最多 90 秒）..."
-if run_on_host "timeout 90 sh -c 'until docker logs $CONTAINER 2>&1 | grep -qF \"$MARKER_DELETE\" && docker logs $CONTAINER 2>&1 | grep -qF \"$MARKER_DIRECT\" && docker logs $CONTAINER 2>&1 | grep -qF \"$MARKER_OS\"; do sleep 2; done'"; then
-    echo "PASS: STRM 守卫全部安装（延迟确认）"
-    run_on_host "docker logs $CONTAINER 2>&1 | grep -F 'STRM-GUARD' | tail -3"
-    exit 0
-fi
-
-echo "FAIL: 未找到全部守卫标记。CMS 可能已更新（模块/方法名变化），或 sitecustomize.py 未被 PYTHONPATH 加载。"
-echo "      检查: docker logs $CONTAINER | grep -i strm-guard"
-echo "      直链拦截守卫需在 CMS override 设置 STRM_GUARD_LIBRARY_ROOTS（媒体库 strm 根目录）。"
+    if (( i < 45 )); then sleep 2; fi
+done
+echo "FAIL: 容器 $CONTAINER 本次启动的日志缺少 STRM 守卫标记"
 exit 1

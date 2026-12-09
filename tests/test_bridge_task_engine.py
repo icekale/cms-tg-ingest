@@ -1872,9 +1872,71 @@ class BridgeSelfShareTaskWorkflowTests(unittest.TestCase):
                 receive_cid="pending-cid",
             )
 
-            self.assertEqual(status, "incomplete")
+            self.assertEqual(status, "excluded_dest")
             self.assertEqual(targets, [])
-            self.assertIsNone(identity)
+            self.assertEqual((identity or {}).get("_excluded_dest", {}).get("folder_id"), "redundant-cid")
+
+    def test_resolve_intake_dest_folders_uses_live_location_when_search_is_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = self._workflow(
+                tmp,
+                self_share_config=bridge.SelfShareConfig(
+                    enabled=True,
+                    strm_root=Path(tmp) / "share-strm",
+                    cms_cid="0",
+                    cms_local_path="/media/share",
+                    excluded_parent_ids={"pending-cid", "redundant-cid"},
+                    auto_organize_retry_seconds=30,
+                ),
+            )
+            show = {"cid": "dest-show", "pid": "tv-parent", "n": "H-幻视任务-2026-[tmdb=213375]", "fc": 1}
+            season = {"cid": "season-01", "pid": "dest-show", "n": "Season 01", "fc": 1}
+            leftover = {"cid": "season-copy", "pid": "redundant-cid", "n": "Season 1(1)", "fc": 1}
+            redundant = {"cid": "redundant-cid", "pid": "0", "n": "冗余", "fc": 1}
+            kept = {"fid": "ep3", "cid": "season-01", "n": "幻视任务 (2026) - S01E03.mkv"}
+            duplicate = {"fid": "ep1", "cid": "season-copy", "n": "VisionQuest.S01E01.mkv"}
+            stale_kept = {"fid": "ep3", "cid": "pending-cid", "n": "VisionQuest.S01E03.mkv"}
+            stale_duplicate = {"fid": "ep1", "cid": "pending-cid", "n": "VisionQuest.S01E01.mkv"}
+            workflow.p115.search_hits = {
+                "VisionQuest.S01E03.mkv": [stale_kept],
+                "VisionQuest.S01E01.mkv": [stale_duplicate],
+                "213375": [show],
+                "dest-show": [show],
+                "season-01": [season],
+                "season-copy": [leftover],
+            }
+            workflow.p115.file_infos = {"ep3": kept, "ep1": duplicate}
+            workflow.p115.files_by_parent = {
+                "dest-show": [season],
+                "season-01": [kept],
+                "season-copy": [duplicate],
+            }
+            workflow.p115.folder_paths = {
+                "season-01": [show, season],
+                "dest-show": [show, {"cid": "tv-parent", "pid": "0", "n": "TV"}],
+                "season-copy": [redundant, leftover],
+            }
+            task_metadata = {
+                "tmdb_hint_id": "213375",
+                "intake_identity": {
+                    "root_ids": ["received-root"],
+                    "files": [
+                        {"id": "ep1", "name": "VisionQuest.S01E01.mkv"},
+                        {"id": "ep3", "name": "VisionQuest.S01E03.mkv"},
+                    ],
+                },
+            }
+
+            status, targets, identity = workflow._resolve_intake_dest_folders(
+                task_metadata,
+                {"tmdb_id": "213375"},
+                receive_cid="pending-cid",
+            )
+
+            self.assertEqual(status, "dest-show")
+            self.assertEqual(targets[0]["file_ids"], ["ep3"])
+            self.assertEqual((identity or {}).get("_excluded_dest", {}).get("folder_id"), "redundant-cid")
+            self.assertIn("VisionQuest.S01E01.mkv", (identity or {}).get("_excluded_dest", {}).get("file_names") or [])
 
     def test_resolve_intake_dest_folders_drops_vanished_file_and_binds_remaining(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2291,6 +2353,33 @@ class BridgeSelfShareTaskWorkflowTests(unittest.TestCase):
 
             self.assertEqual(result.outcome, StageOutcome.COMPLETE)
             self.assertEqual(stored["own_share_file_id"], "shared-folder")
+
+    def test_conflicting_folder_owner_uses_folder_tmdb_when_task_has_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = self._workflow(tmp)
+            owner = self.tasks.upsert_task("owner", "", "https://115cdn.com/s/owner")
+            self.tasks.record_event(
+                owner.id,
+                TaskStage.ORGANIZING,
+                TaskStatus.PENDING,
+                "owner",
+                metadata_patch={"own_share_file_id": "shared-folder", "tmdb_id": "213375"},
+            )
+            task = self._claim_task("abc", "1234", TaskStage.ORGANIZING, {})
+            same_show = {"file_id": "shared-folder", "file_name": "H-幻视任务-2026-[tmdb=213375]"}
+            unnamed = {"file_id": "shared-folder", "file_name": "Season 1"}
+            self.assertIsNone(workflow._conflicting_folder_owner(task, same_show, {}, {}, ""))
+            self.assertEqual(workflow._conflicting_folder_owner(task, unnamed, {}, {}, "").id, owner.id)
+            other = self.tasks.upsert_task("other", "", "https://115cdn.com/s/other")
+            self.tasks.record_event(
+                other.id,
+                TaskStage.ORGANIZING,
+                TaskStatus.PENDING,
+                "other",
+                metadata_patch={"own_share_file_id": "other-folder", "tmdb_id": "999"},
+            )
+            mismatched = {"file_id": "other-folder", "file_name": "H-别的剧-2026-[tmdb=213375]"}
+            self.assertEqual(workflow._conflicting_folder_owner(task, mismatched, {}, {}, "").id, other.id)
 
     def test_organizing_stage_rejects_folder_when_later_owner_has_different_tmdb(self):
         with tempfile.TemporaryDirectory() as tmp:

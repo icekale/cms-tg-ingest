@@ -2534,6 +2534,9 @@ class WebLoginAuthTests(unittest.TestCase):
             # test environment (see test_default_mode_api_and_missing_frontend_are_safe).
             status, _headers, _body = app.handle_request("GET", "/app/", {"Cookie": cookie}, b"")
             self.assertEqual(status, 404)
+            app.handle_request("POST", "/logout", {}, b"")
+            still_logged_in, _, _ = app.handle_request("GET", "/api/v1/settings", {"Cookie": cookie}, b"")
+            self.assertEqual(still_logged_in, 200)
 
             logout_status, logout_headers, _logout_body = app.handle_request(
                 "POST", "/logout", {"Cookie": cookie}, b""

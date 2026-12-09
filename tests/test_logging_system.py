@@ -318,6 +318,14 @@ class LoggingSystemTests(unittest.TestCase):
         rows = hub.snapshot(LogFilter("all", 1000, ""))
         self.assertEqual([row.text for row in rows], ["same message", "same message"])
 
+    def test_rate_buckets_expire_and_bound_unique_messages(self):
+        hub = LogHub(capacity=3, rate_limit=True)
+        for i in range(100):
+            hub.publish(1.0, "INFO", "worker", f"job {i}")
+        self.assertLessEqual(len(hub._rate_buckets), 3)
+        hub.publish(2.0, "INFO", "worker", "next")
+        self.assertEqual(len(hub._rate_buckets), 1)
+
     def test_restore_reads_oldest_rotation_first_limits_rows_and_keeps_bad_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cms-tg-ingest.log"

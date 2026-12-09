@@ -6,7 +6,7 @@ Cloud Media Sync（CMS）的 Telegram 自动入库外挂。把 115 分享、磁�
 链接 -> 115 接收/云下载 -> CMS 整理 -> shared/direct STRM -> 媒体库 -> Emby
 ```
 
-**0.5.2** 使用一份 SQLite 任务库和唯一 TaskRunner 写入者；观察者只入队命令。当前镜像 `icekale/cms-tg-ingest:0.5.48`。
+**0.5.2** 使用一份 SQLite 任务库和唯一 TaskRunner 写入者；观察者只入队命令。当前镜像 `icekale/cms-tg-ingest:0.5.49`。
 
 ## 核心能力
 
@@ -32,7 +32,7 @@ Cloud Media Sync（CMS）的 Telegram 自动入库外挂。把 115 分享、磁�
 固定版本镜像：
 
 ```sh
-docker pull icekale/cms-tg-ingest:0.5.48
+docker pull icekale/cms-tg-ingest:0.5.49
 ```
 
 ### 完整 Docker Compose
@@ -42,7 +42,7 @@ docker pull icekale/cms-tg-ingest:0.5.48
 ```yaml
 services:
   cms-tg-ingest:
-    image: icekale/cms-tg-ingest:0.5.48
+    image: icekale/cms-tg-ingest:0.5.49
     container_name: cms-tg-ingest
     restart: unless-stopped
     env_file:
@@ -55,8 +55,8 @@ services:
       - /mnt/user/Unraid/strm:/mnt/user/Unraid/strm:rw
       # CMS 导出的 115 Cookie。
       - /mnt/user/appdata/cloud-media-sync/config/115-cookies.txt:/config/115-cookies.txt:ro
-      # CMS 在线数据库，用于识别整理后的目录。
-      - /mnt/user/appdata/cloud-media-sync/config/cms-online.db:/cms/cms-online.db:ro
+      # 只读挂载 CMS 数据库所在目录，连同 cms-online.db-wal 和 -shm 一起读取。
+      - /mnt/user/appdata/cloud-media-sync/config:/cms:ro
       # CMS 配置目录，用于读取并跟随 OAuth 刷新后的 HDHive 授权文件。
       - /mnt/user/appdata/cloud-media-sync/config:/config/cms-config:ro
       # Docker Socket（CMS 守卫检查与镜像拉取需要，可去掉以增强隔离）。

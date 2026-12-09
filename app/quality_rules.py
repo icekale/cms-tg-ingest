@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import is_under_any_root
+from .config import safe_resolve
 from .models import TaskSnapshot
 from .strm_mode import effective_task_strm_mode
 
@@ -91,7 +91,9 @@ def is_path_within_allowed_roots(path: str | Path, allowed_roots: Iterable[str |
     if allowed_roots is None:
         return True
     try:
-        return is_under_any_root(Path(path), [Path(root) for root in allowed_roots])
+        destination = safe_resolve(Path(path))
+        roots = {safe_resolve(Path(root)) for root in allowed_roots}
+        return destination not in roots and any(destination.is_relative_to(root) for root in roots)
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
 

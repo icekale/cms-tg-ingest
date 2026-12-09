@@ -25,13 +25,18 @@ async function load() {
   } catch (err) { message.error(err.message) }
 }
 
-async function waitForHdhiveJob() {
+async function waitForHdhiveJob(key = 'hdhive:run') {
   for (let i = 0; i < 20; i++) {
-    await new Promise(resolve => setTimeout(resolve, 400))
-    await load()
-    const state = data.value.background_job?.state
-    if (!state || !['queued', 'running'].includes(state)) return
+    await new Promise(resolve => setTimeout(resolve, 1000))
+    try {
+      const { job } = await api.hdhiveJobStatus(key)
+      if (!job || !['queued', 'running'].includes(job.state)) break
+    } catch (err) {
+      if (err.message.includes('(404)')) break
+      throw err
+    }
   }
+  await load()
 }
 
 async function createSubscription() {
@@ -56,7 +61,7 @@ async function subscriptionAction(id, action) {
   try {
     await api.hdhiveSubscriptionAction(id, action)
     message.success(action === 'check' ? '检查已提交' : '操作已提交')
-    if (action === 'check') await waitForHdhiveJob()
+    if (action === 'check') await waitForHdhiveJob(`hdhive:subscription:${id}`)
     else await load()
   } catch (err) { message.error(err.message) }
 }
@@ -82,7 +87,7 @@ async function confirmItem(id) {
   try {
     await api.hdhiveItemConfirm(id)
     message.success('解锁已提交')
-    await waitForHdhiveJob()
+    await waitForHdhiveJob(`hdhive:item:${id}`)
   } catch (err) { message.error(err.message) }
 }
 

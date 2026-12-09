@@ -16,7 +16,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("docker/build-push-action", content)
         self.assertIn("docker/metadata-action", content)
         self.assertIn("type=semver,pattern={{version}}", content)
-        self.assertIn("type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}", content)
+        self.assertIn("uses: ./.github/workflows/ci.yml", content)
+        self.assertIn("needs: verify", content)
+        self.assertIn("workflow_call:", (RELEASE_WORKFLOW.parent / "ci.yml").read_text())
+        self.assertEqual(content.count("flavor: latest=false"), 2)
+        self.assertEqual(content.count("type=raw,value=latest,enable=${{ steps.version.outputs.stable == 'true' }}"), 2)
         self.assertIn("platforms: linux/amd64,linux/arm64", content)
 
     def test_release_metadata_describes_multi_directory_resume(self):
@@ -57,7 +61,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "env_file:",
             "./data:/data",
             "115-cookies.txt:/config/115-cookies.txt:ro",
-            "cms-online.db:/cms/cms-online.db:ro",
+            "config:/cms:ro",
             "config:/config/cms-config:ro",
             "healthcheck:",
         ):

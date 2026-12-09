@@ -222,7 +222,7 @@ class HdhiveSubscriptionServiceTests(unittest.TestCase):
         service = HdhiveSubscriptionService(
             proxy=proxy,
             store=store,
-            enqueue_links=lambda urls, chat_id: intake_calls.append((list(urls), str(chat_id))),
+            enqueue_links=lambda urls, chat_id: intake_calls.append((list(urls), str(chat_id))) or len(intake_calls),
             auto_unlock_max_points=20,
             tmdb_resolver=tmdb_resolver,
             emby=emby,
@@ -326,7 +326,9 @@ class HdhiveSubscriptionServiceTests(unittest.TestCase):
         )
         try:
             stored = store.upsert_item(subscription.id, "S01E01-S01E07", "ghost", "valid", 1080, 0)
-            store.mark_item_enqueued(stored.id)
+            # Seed the legacy row directly: new writes require a positive task id.
+            with store._lock, store._connection() as connection:
+                connection.execute("UPDATE hdhive_subscription_items SET status='enqueued' WHERE id=?", (stored.id,))
             result = service.check(subscription.id)
             current = store.get_item(stored.id)
         finally:
@@ -1738,7 +1740,7 @@ class HdhiveSubscriptionSchedulerTests(unittest.TestCase):
             service = HdhiveSubscriptionService(
                 proxy=proxy,
                 store=store,
-                enqueue_links=lambda urls, chat_id: intake_calls.append((urls, chat_id)),
+                enqueue_links=lambda urls, chat_id: intake_calls.append((urls, chat_id)) or len(intake_calls),
                 auto_unlock_max_points=20,
             )
             scheduler = HdhiveSubscriptionScheduler(service, store, enabled=True)

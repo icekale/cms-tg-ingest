@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
-from app.clients.p115 import p115_file_name, p115_is_folder, p115_item_id, p115_item_parent_id
+from app.clients.p115 import list_directory_files, p115_file_name, p115_is_folder, p115_item_id, p115_item_parent_id
 
 VIDEO_SUFFIXES = (".mkv", ".mp4", ".ts", ".iso", ".avi", ".mov", ".wmv", ".m2ts")
 _SEASON_NAME = re.compile(r"(?i)^(season\s*\d+|第.+季)$")
@@ -44,12 +44,12 @@ def snapshot_files(roots: list[dict[str, Any]], list_files: ListFiles) -> list[d
         if not root.get("is_folder"):
             add(file_id, name)
             continue
-        children = list_files(file_id, limit=500)
+        children = list_directory_files(list_files, file_id)
         for item in children:
             child_id = p115_item_id(item)
             child_name = p115_file_name(item)
             if p115_is_folder(item):
-                nested = list_files(child_id, limit=500)
+                nested = list_directory_files(list_files, child_id)
                 if is_season_folder_name(child_name) or any(
                     is_video_name(p115_file_name(episode)) for episode in nested
                 ):
@@ -141,13 +141,13 @@ def collect_file_ids_under_dest(dest_id: str, list_files: ListFiles) -> set[str]
     found: set[str] = set()
     if not dest_id:
         return found
-    children = list_files(dest_id, limit=500)
+    children = list_directory_files(list_files, dest_id)
     for item in children:
         item_id = p115_item_id(item)
         if item_id:
             found.add(item_id)
         if p115_is_folder(item) and is_season_folder_name(p115_file_name(item)):
-            for episode in list_files(item_id, limit=500):
+            for episode in list_directory_files(list_files, item_id):
                 episode_id = p115_item_id(episode)
                 if episode_id:
                     found.add(episode_id)

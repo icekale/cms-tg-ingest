@@ -192,13 +192,15 @@ class TmdbApiResolver:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.api_key or self.bearer_token)
+        return bool(self.api_key or self.bearer_token or (self.fallback and getattr(self.fallback, "enabled", True)))
 
     def lookup(self, tmdb_id: str, media_type: str, share_name: str) -> dict[str, Any]:
         media_type = "movie" if media_type == "movie" else "tv"
         tmdb_id = str(tmdb_id or "").strip()
-        if not tmdb_id or not self.enabled:
+        if not tmdb_id:
             return {"ok": False, "type": media_type, "tmdb_id": tmdb_id}
+        if not self.api_key and not self.bearer_token:
+            return self.fallback.lookup(tmdb_id, media_type, share_name) if self.fallback else {"ok": False, "type": media_type, "tmdb_id": tmdb_id}
         try:
             return self._normalize_details(self._request(f"/{media_type}/{tmdb_id}", {"language": "zh-CN"}), media_type)
         except Exception:
@@ -210,8 +212,10 @@ class TmdbApiResolver:
     def search(self, query: str, media_type: str = "tv") -> dict[str, Any]:
         query = str(query or "").strip()
         media_type = "movie" if media_type == "movie" else "tv"
-        if not query or not self.enabled:
+        if not query:
             return {"ok": False, "type": media_type}
+        if not self.api_key and not self.bearer_token:
+            return self.fallback.search(query, media_type) if self.fallback else {"ok": False, "type": media_type}
         try:
             data = self._request(f"/search/{media_type}", {"query": query, "language": "zh-CN", "include_adult": "false"})
             results = data.get("results") if isinstance(data, dict) else []

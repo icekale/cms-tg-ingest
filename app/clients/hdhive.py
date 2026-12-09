@@ -24,12 +24,19 @@ def _as_text(value: Any) -> str:
 
 
 def _as_int(value: Any) -> int | None:
-    if value in (None, ""):
-        return None
-    try:
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
         return int(value)
-    except (TypeError, ValueError):
-        return None
+    return None
+
+
+def _as_bool(value: Any) -> bool:
+    if type(value) is bool:
+        return value
+    if type(value) is int:
+        return value == 1
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _as_tuple(value: Any) -> tuple[str, ...]:
@@ -188,7 +195,8 @@ class HdhiveProxyClient:
                 refreshed = True
                 try:
                     with self._refresh_lock:
-                        self.refresh_via_cms()
+                        if self._access_token() == token:
+                            self.refresh_via_cms()
                 except Exception as exc:
                     raise HdhiveProxyError(
                         "HDHIVE_TOKEN_REFRESH_FAILED",
@@ -282,10 +290,10 @@ class HdhiveProxyClient:
             source=_as_tuple(item.get("source")),
             subtitle_language=_as_tuple(item.get("subtitle_language")),
             subtitle_type=_as_tuple(item.get("subtitle_type")),
-            unlock_points=_as_int(item.get("unlock_points")),
+            unlock_points=_as_int(item.get("unlock_points")) if str(item.get("unlock_points")).strip().isdecimal() else None,
             validate_status=_as_text(item.get("validate_status")),
             validate_message=_as_text(item.get("validate_message")),
-            is_unlocked=bool(item.get("is_unlocked")),
+            is_unlocked=_as_bool(item.get("is_unlocked")),
             season_number=_as_int(item.get("season_number")),
             episode_number=_as_int(item.get("episode_number")),
             episode_key=_as_text(item.get("episode_key") or item.get("episode_code")),
@@ -317,7 +325,7 @@ class HdhiveProxyClient:
             full_url=_as_text(item.get("full_url") or item.get("url")),
             message=_as_text(item.get("message") or item.get("msg")),
             error_code=_as_text(item.get("error_code") or item.get("code")),
-            already_owned=bool(item.get("already_owned")),
+            already_owned=_as_bool(item.get("already_owned")),
             points_spent=points_spent,
         )
 

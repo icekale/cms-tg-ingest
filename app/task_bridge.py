@@ -109,7 +109,9 @@ def reset_self_share_submission_for_reprocess(submission_store: Any | None, task
     metadata = getattr(task, "metadata", {}) or {}
     submission_id = getattr(task, "submission_id", None) or metadata.get("submission_id")
     row = None
-    if submission_id not in (None, "") and hasattr(submission_store, "find_by_id"):
+    if hasattr(submission_store, "row_for_task"):
+        row = submission_store.row_for_task(task)
+    elif submission_id not in (None, "") and hasattr(submission_store, "find_by_id"):
         try:
             row = submission_store.find_by_id(int(submission_id))
         except (TypeError, ValueError):

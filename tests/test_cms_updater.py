@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import threading
@@ -141,14 +142,11 @@ class CmsUpdaterTests(unittest.TestCase):
     def test_docker_pull_parses_tag_from_image_ref(self):
         captured = {}
 
-        class FakeResponse:
+        class FakeResponse(io.BytesIO):
             status = 200
 
-            def read(self, size):
-                return b""
-
-            def close(self):
-                pass
+            def __init__(self):
+                super().__init__(b'{"status":"Download complete"}\n')
 
         class FakeConn:
             def __init__(self, *args, **kwargs):
@@ -177,14 +175,11 @@ class CmsUpdaterTests(unittest.TestCase):
     def test_docker_pull_omits_tag_for_digest(self):
         captured = {}
 
-        class FakeResponse:
+        class FakeResponse(io.BytesIO):
             status = 200
 
-            def read(self, size):
-                return b""
-
-            def close(self):
-                pass
+            def __init__(self):
+                super().__init__(b'{"status":"Download complete"}\n')
 
         class FakeConn:
             def __init__(self, *args, **kwargs):
@@ -209,22 +204,16 @@ class CmsUpdaterTests(unittest.TestCase):
     def test_docker_pull_consumes_full_stream(self):
         reads = []
 
-        class FakeResponse:
+        class FakeResponse(io.BytesIO):
             status = 200
 
             def __init__(self):
-                self.remaining = 65536 * 3
+                super().__init__(b'{"status":"Downloading"}\n' * 4)
 
-            def read(self, size):
-                if self.remaining <= 0:
-                    return b""
-                amount = min(size, self.remaining)
-                self.remaining -= amount
-                reads.append(amount)
-                return b"x" * amount
-
-            def close(self):
-                pass
+            def readline(self, size=-1):
+                line = super().readline(size)
+                reads.append(len(line))
+                return line
 
         class FakeConn:
             def __init__(self, *args, **kwargs):

@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -438,13 +438,14 @@ class LogStream:
 
 class LogHub:
     def __init__(self, capacity: int = LOG_HISTORY_LIMIT, rate_limit: bool = False):
-        self._entries: deque[LogEntry] = deque(maxlen=max(1, capacity))
+        self._capacity = max(1, int(capacity))
+        self._entries: deque[LogEntry] = deque(maxlen=self._capacity)
         self._total_bytes = 0
         self._next_id = 1
         self._streams: set[LogStream] = set()
         self._lock = threading.RLock()
         self._rate_limit = bool(rate_limit)
-        self._rate_buckets: dict[tuple[str, str, str], float] = {}
+        self._rate_buckets: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 
     @property
     def subscriber_count(self) -> int:
@@ -457,9 +458,13 @@ class LogHub:
             if self._rate_limit:
                 key = (str(level or "INFO").upper(), str(logger or "root"), safe_text)
                 previous = self._rate_buckets.get(key)
-                if previous is not None and float(created_at) - previous < 1.0:
+                if previous is not None and 0 <= created_at - previous < 1.0:
                     return None
                 self._rate_buckets[key] = float(created_at)
+                self._rate_buckets.move_to_end(key)
+                while (len(self._rate_buckets) > self._capacity
+                       or created_at - next(iter(self._rate_buckets.values())) >= 1.0):
+                    self._rate_buckets.popitem(last=False)
             entry = LogEntry(
                 id=self._next_id,
                 created_at=float(created_at),

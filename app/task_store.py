@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from .database import Database
 from .models import StageCheckpoint, StageResult, TaskOperation, TaskSnapshot, TaskStage, TaskStatus
 from .quality_rules import quality_attempt_count
 from .self_share_settings import normalize_receive_cid, normalize_self_share_review_mode
@@ -61,11 +62,15 @@ def _project_workflow_facts(
 ) -> dict[str, Any]:
     facts: dict[str, Any] = {
         "id": int(task["id"]),
+        "source_type": str(_row_value(task, "source_type")),
+        "source_key": str(_row_value(task, "source_key")),
         "share_code": str(_row_value(task, "share_code")),
         "receive_code": str(_row_value(task, "receive_code")),
         "url": str(_row_value(task, "url")),
         "title": str(_row_value(task, "title")),
         "status": str(_row_value(task, "status")),
+        "cms_submission_status": str(_row_value(media, "cms_submission_status")),
+        "workflow_phase": str(_row_value(share, "workflow_phase")),
         "current_stage": str(_row_value(task, "current_stage")),
         "created_at": float(_row_value(task, "created_at", 0) or 0),
         "updated_at": float(_row_value(task, "updated_at", 0) or 0),
@@ -103,7 +108,10 @@ def _project_workflow_facts(
                 "workflow_mode": "self_share_sync",
             }
         )
-        if str(facts.get("share_sync_status") or "").lower() == "restore_submitted":
+        restore_claimed_at = _row_value(share, "restore_sync_claimed_at", 0)
+        if restore_claimed_at:
+            facts["restore_sync_claimed_at"] = float(restore_claimed_at)
+        if not facts["workflow_phase"] and facts["share_sync_status"].lower() == "restore_submitted":
             facts["workflow_phase"] = "restore_share_sync_submitted"
     if move is not None:
         facts.update(
@@ -160,6 +168,21 @@ COMMAND_TYPES = frozenset(
         "terminate",
     }
 )
+COMMAND_CLAIM_TIMEOUT_SECONDS = 300
+_COMMAND_UNAPPLIED = '{"effect":"unapplied"}'
+_COMMAND_EFFECT_STARTED = '{"effect":"started"}'
+
+
+class RunnerLeaseLost(RuntimeError):
+    """This runner is no longer allowed to claim work or publish its result."""
+
+    task: TaskSnapshot | None = None
+
+
+class WorkflowSourceConflict(RuntimeError):
+    """A workflow source changed while an idempotent preparation was in flight."""
+
+
 STRM_DEFAULT_MODE_KEY = "strm_default_mode"
 OWN_SHARE_RECEIVE_CODE_KEY = "own_share_receive_code_override"
 SELF_SHARE_RECEIVE_CID_KEY = "self_share_receive_cid_override"
@@ -417,35 +440,75 @@ class TaskLockClaimResult:
 
 
 class TaskStore:
-    def __init__(self, db_path: str | Path, default_strm_mode: str = "shared"):
+    def __init__(
+        self,
+        db_path: str | Path,
+        default_strm_mode: str = "shared",
+        *,
+        readonly: bool = False,
+    ):
         self.db_path = db_path if isinstance(db_path, Path) else Path(db_path)
         self.default_strm_mode = normalize_strm_mode(default_strm_mode)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._init_db()
+        self.readonly = readonly
+        self._lock = threading.RLock()
+        self._runner_lease_local = threading.local()
+        if not readonly:
+            self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 30000")
-        return conn
+        return Database(self.db_path).connect(read_only=self.readonly)
+
+    @contextmanager
+    def runner_session(self, owner: str, token: str, clock: Callable[[], float]):
+        previous = getattr(self._runner_lease_local, "lease", None)
+        self._runner_lease_local.lease = (owner, token, clock)
+        try:
+            yield
+        finally:
+            self._runner_lease_local.lease = previous
+
+    def _check_runner_lease(self, conn: sqlite3.Connection) -> None:
+        lease = getattr(self._runner_lease_local, "lease", None)
+        if lease is None:
+            return
+        owner, token, clock = lease
+        if not token:
+            if conn.execute("SELECT 1 FROM runner_leases WHERE name = 'task_runner' AND expires_at > ?", (clock(),)).fetchone():
+                raise RunnerLeaseLost("another runner owns the lease")
+            return
+        row = conn.execute(
+            "SELECT 1 FROM runner_leases WHERE name = 'task_runner' "
+            "AND owner = ? AND token = ? AND expires_at > ?",
+            (owner, token, clock()),
+        ).fetchone()
+        if row is None:
+            raise RunnerLeaseLost("runner lease expired or transferred")
 
     @contextmanager
     def _connection(self):
+        command_conn = getattr(self._runner_lease_local, "command_connection", None)
+        if command_conn is not None:
+            yield command_conn
+            return
         conn = self._connect()
         try:
+            self._check_runner_lease(conn)
             yield conn
+            if conn.in_transaction:
+                self._check_runner_lease(conn)
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
-        from .database import Database
+    @staticmethod
+    def _begin_immediate(conn: sqlite3.Connection) -> None:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
 
+    def _init_db(self) -> None:
         Database(self.db_path).initialize()
         with self._connection() as conn:
             self._ensure_columns(conn)
@@ -595,6 +658,35 @@ class TaskStore:
         probe = conn.execute("SELECT * FROM task_probes WHERE task_id = ?", (int(task_id),)).fetchone()
         return _project_workflow_facts(task, media, share, move, emby, cleanup, probe)
 
+    def _snapshots_with_facts(self, conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[TaskSnapshot]:
+        if not rows:
+            return []
+        ids = [int(row["id"]) for row in rows]
+        tables = ("task_media", "task_shares", "task_moves", "task_emby", "task_cleanups", "task_probes")
+        by_table: list[dict[int, sqlite3.Row]] = []
+        for table in tables:
+            facts: dict[int, sqlite3.Row] = {}
+            for offset in range(0, len(ids), 400):
+                batch = ids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                try:
+                    records = conn.execute(
+                        f"SELECT * FROM {table} WHERE task_id IN ({placeholders})", batch
+                    ).fetchall()
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != f"no such table: {table}":
+                        raise
+                    # Legacy task databases keep these fields in metadata_json.
+                    break
+                facts.update((int(record["task_id"]), record) for record in records)
+            by_table.append(facts)
+        return [
+            self._apply_workflow_facts(
+                self._snapshot(row), _project_workflow_facts(row, *(records.get(int(row["id"])) for records in by_table))
+            )
+            for row in rows
+        ]
+
     def _overlay_facts_on_task(self, task: TaskSnapshot, conn: sqlite3.Connection | None = None) -> TaskSnapshot:
         try:
             facts = (
@@ -604,10 +696,16 @@ class TaskStore:
             )
         except sqlite3.OperationalError:
             return task
+        return self._apply_workflow_facts(task, facts)
+
+    @staticmethod
+    def _apply_workflow_facts(task: TaskSnapshot, facts: dict[str, Any]) -> TaskSnapshot:
         metadata = dict(task.metadata)
         changed = False
         skip = {
             "id",
+            "source_type",
+            "source_key",
             "share_code",
             "receive_code",
             "url",
@@ -999,6 +1097,28 @@ class TaskStore:
     def clear_self_share_review_mode_override(self) -> None:
         self.delete_runtime_state(SELF_SHARE_REVIEW_MODE_KEY)
 
+    def integration_overrides(self, keys: tuple[str, ...]) -> dict[str, str]:
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(f"SELECT key, value FROM runtime_state WHERE key IN ({placeholders})", keys)
+            return {row["key"]: row["value"] for row in rows}
+
+    def update_integration_overrides(self, changes: dict[str, str | None]) -> None:
+        """Apply one validated integration settings change in a single transaction."""
+        timestamp = time.time()
+        with self._lock, self._connection() as conn:
+            for key, value in changes.items():
+                if value is None:
+                    conn.execute("DELETE FROM runtime_state WHERE key = ?", (key,))
+                else:
+                    conn.execute(
+                        "INSERT INTO runtime_state(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, timestamp),
+                    )
+
     def get_emby_base_url_override(self) -> str | None:
         state = self.get_runtime_state(EMBY_BASE_URL_OVERRIDE_KEY)
         if state is None:
@@ -1195,6 +1315,8 @@ class TaskStore:
                 raise KeyError(f"task not found: {task_id}")
             if row["source_type"] == "cloud_download" and normalized != "shared":
                 raise ValueError("云任务只支持 shared STRM 模式")
+            if str(row["claimed_by"] or "").strip() or str(row["claim_token"] or "").strip():
+                raise RuntimeError("任务正在执行，不能修改 STRM 模式")
             if is_strm_mode_locked(row["current_stage"]):
                 raise RuntimeError("STRM 模式已锁定，不能修改")
             merged_metadata = self._merge_metadata(row["metadata_json"], {"strm_mode": normalized})
@@ -1685,7 +1807,7 @@ class TaskStore:
         """
         current_time = time.time() if now is None else float(now)
         with self._lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if row is None:
                 return None
@@ -1737,37 +1859,41 @@ class TaskStore:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
         return self._snapshot(updated)
 
-    def list_recent_tasks(self, limit: int = 20) -> list[TaskSnapshot]:
-        with self._lock, self._connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE COALESCE(archived_at, 0) = 0
-                ORDER BY updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-        return [self._snapshot_with_facts(row) for row in rows]
+    def list_recent_tasks(self, limit: int = 20, *, status: str = "") -> list[TaskSnapshot]:
+        return self._list_task_snapshots(limit, open_only=False, status=status)
 
-    def list_open_tasks(self) -> list[TaskSnapshot]:
-        open_statuses = (
-            TaskStatus.PENDING.value,
-            TaskStatus.RUNNING.value,
-            TaskStatus.FAILED.value,
-            TaskStatus.NEEDS_ACTION.value,
-        )
+    def list_open_tasks(self, limit: int | None = None) -> list[TaskSnapshot]:
+        return self._list_task_snapshots(limit, open_only=True)
+
+    def _list_task_snapshots(
+        self, limit: int | None, *, open_only: bool, status: str = ""
+    ) -> list[TaskSnapshot]:
         with self._lock, self._connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")  # Keep the selected tasks and their facts in the same read snapshot.
+            where = []
+            params: list[Any] = []
+            if limit is not None:
+                limit = max(1, int(limit))
+            if open_only:
+                where.append("status IN (?, ?, ?, ?)")
+                params.extend((TaskStatus.PENDING.value, TaskStatus.RUNNING.value, TaskStatus.FAILED.value, TaskStatus.NEEDS_ACTION.value))
+            elif status:
+                where.append("lower(status) = lower(?)")
+                params.append(str(status).strip())
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(tasks)")} if self.readonly and open_only else set()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")} if self.readonly else {"archived_at"}
+            if "archived_at" in columns:
+                where.append("COALESCE(archived_at, 0) = 0")
+            index = " INDEXED BY idx_tasks_next_run" if open_only and (not self.readonly or "idx_tasks_next_run" in indexes) else ""
+            filters = " WHERE " + " AND ".join(where) if where else ""
+            limit_sql = " LIMIT ?" if limit is not None else ""
+            if limit is not None:
+                params.append(int(limit))
             rows = conn.execute(
-                """
-                SELECT * FROM tasks INDEXED BY idx_tasks_next_run
-                WHERE status IN (?, ?, ?, ?)
-                  AND COALESCE(archived_at, 0) = 0
-                ORDER BY updated_at DESC, id DESC
-                """,
-                open_statuses,
+                f"SELECT * FROM tasks{index}{filters} ORDER BY updated_at DESC, id DESC{limit_sql}", params
             ).fetchall()
-        return [self._snapshot_with_facts(row) for row in rows]
+            return self._snapshots_with_facts(conn, rows)
 
     def find_pending_stage(self, stage: TaskStage, *, exclude_task_id: int | None = None) -> TaskSnapshot | None:
         params: list[Any] = [stage.value, TaskStatus.PENDING.value, TaskStatus.RUNNING.value]
@@ -2524,7 +2650,7 @@ class TaskStore:
         current_time = time.time() if now is None else float(now)
         actor = str(actor)
         with self._lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if row is None:
                 return None
@@ -2788,6 +2914,7 @@ class TaskStore:
         "task_media": frozenset(
             {
                 "cms_task_id",
+                "cms_submission_status",
                 "title",
                 "media_type",
                 "tmdb_id",
@@ -2812,6 +2939,8 @@ class TaskStore:
                 "validation_status",
                 "validation_error",
                 "share_sync_status",
+                "workflow_phase",
+                "restore_sync_claimed_at",
                 "created_at",
             }
         ),
@@ -3003,19 +3132,24 @@ class TaskStore:
         row_id: int,
         retry_seconds: float = 60,
         now: float | None = None,
+        *,
+        claimed_by: str = "",
+        claim_token: str = "",
     ) -> bool:
         timestamp = time.time() if now is None else float(now)
-        facts = self.workflow_facts(int(row_id))
-        if not facts:
-            return False
-        if str(facts.get("share_sync_status") or "").lower() == "restore_submitted":
-            stale_before = timestamp - max(1.0, float(retry_seconds))
-            if float(facts.get("updated_at") or 0) > stale_before:
-                return False
-        self.write_facts(int(row_id), share={"share_sync_status": "restore_submitted"}, now=timestamp)
         with self._lock, self._connection() as conn:
-            conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (timestamp, int(row_id)))
-        return True
+            cursor = conn.execute(
+                """
+                INSERT INTO task_shares (task_id, share_sync_status, workflow_phase, restore_sync_claimed_at)
+                SELECT id, 'restore_submitted', 'restore_share_sync_submitted', ? FROM tasks
+                WHERE id = ? AND claimed_by = ? AND claim_token = ? AND COALESCE(archived_at, 0) = 0
+                ON CONFLICT(task_id) DO UPDATE SET share_sync_status = excluded.share_sync_status,
+                    workflow_phase = excluded.workflow_phase, restore_sync_claimed_at = excluded.restore_sync_claimed_at
+                WHERE lower(task_shares.share_sync_status) != 'restore_submitted' OR task_shares.restore_sync_claimed_at <= ?
+                """,
+                (timestamp, int(row_id), claimed_by, claim_token, timestamp - max(1.0, float(retry_seconds))),
+            )
+            return cursor.rowcount == 1
 
     def mark_invalid_share_cleaned(self, row_id: int, reason: str, now: float | None = None) -> dict[str, Any]:
         timestamp = time.time() if now is None else float(now)
@@ -3185,7 +3319,7 @@ class TaskStore:
         now = time.time()
         with self._lock, self._connection() as conn:
             # Acquire the write lock before reading metadata so concurrent patches do not lose updates.
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
             current = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if current is None:
                 if any(value is not None for value in (expected_stage, expected_status, expected_claimed_by, expected_claimed_at, expected_claim_token, expected_updated_at)):
@@ -3780,13 +3914,13 @@ class TaskStore:
         payload_json = self._operation_json(payload)
         current_time = time.time() if now is None else float(now)
         with self._lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
             existing = conn.execute(
                 "SELECT * FROM task_commands WHERE idempotency_key = ?",
                 (str(idempotency_key),),
             ).fetchone()
             if existing is not None:
-                if existing["command_type"] != command_type or existing["payload_json"] != payload_json:
+                if existing["task_id"] != int(task_id) or existing["command_type"] != command_type or existing["payload_json"] != payload_json:
                     raise ValueError("command payload identity is immutable")
                 return dict(existing)
             conn.execute(
@@ -3813,11 +3947,72 @@ class TaskStore:
             ).fetchone()
         return dict(row)
 
+    @contextmanager
+    def _shared_connection(self, conn):
+        previous = getattr(self._runner_lease_local, "command_connection", None)
+        self._runner_lease_local.command_connection = conn
+        try:
+            yield conn
+        finally:
+            self._runner_lease_local.command_connection = previous
+
+    @contextmanager
+    def _shared_transaction(self):
+        """Nested store calls on this thread participate in the same writer transaction."""
+        with self._lock, self._connection() as conn:
+            self._begin_immediate(conn)
+            with self._shared_connection(conn):
+                yield conn
+
+    @contextmanager
+    def command_transaction(self, command_id: int, claim_token: str, owner: str, now: float | None = None):
+        current_time = time.time() if now is None else float(now)
+        with self._shared_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_commands WHERE id = ? AND claim_token = ? "
+                "AND claimed_by = ? AND status = 'claimed' AND claimed_at > ?",
+                (int(command_id), str(claim_token), str(owner), current_time - COMMAND_CLAIM_TIMEOUT_SECONDS),
+            ).fetchone()
+            yield dict(row) if row is not None else None
+
+    def renew_command_claim(self, command_id: int, claim_token: str, owner: str, now: float | None = None) -> bool:
+        current_time = time.time() if now is None else float(now)
+        with self._lock, self._connection() as conn:
+            cursor = conn.execute(
+                "UPDATE task_commands SET claimed_at = ?, updated_at = ? "
+                "WHERE id = ? AND claim_token = ? AND claimed_by = ? AND status = 'claimed' AND claimed_at > ?",
+                (current_time, current_time, int(command_id), str(claim_token), str(owner), current_time - COMMAND_CLAIM_TIMEOUT_SECONDS),
+            )
+        return int(cursor.rowcount or 0) == 1
+
+    def start_command_effect(self, command_id: int, claim_token: str) -> bool:
+        """Commit this marker *before* touching the filesystem, never across filesystem I/O."""
+        with self._lock, self._connection() as conn:
+            return conn.execute(
+                "UPDATE task_commands SET result_json = ? WHERE id = ? AND claim_token = ? "
+                "AND status = 'claimed' AND result_json = ?",
+                (_COMMAND_EFFECT_STARTED, command_id, claim_token, _COMMAND_UNAPPLIED),
+            ).rowcount == 1
+
+    def _recover_commands(self, conn, condition: str, params: tuple, now: float) -> None:
+        # A legacy claim has no durable indication of whether it already ran. Do not replay it.
+        conn.execute(
+            "UPDATE task_commands SET status = 'failed', error = ?, result_json = ?, updated_at = ? "
+            f"WHERE status = 'claimed' AND {condition} AND result_json != ?",
+            ("命令执行结果未知，请人工核实后重试", '{"reason":"manual_review_required"}', now, *params, _COMMAND_UNAPPLIED),
+        )
+        conn.execute(
+            "UPDATE task_commands SET status = 'pending', claim_token = '', claimed_by = '', "
+            f"claimed_at = 0, result_json = '{{}}', updated_at = ? WHERE status = 'claimed' AND {condition}",
+            (now, *params),
+        )
+
     def claim_next_command(self, owner: str, now: float | None = None) -> dict[str, Any] | None:
         current_time = time.time() if now is None else float(now)
         token = str(uuid.uuid4())
         with self._lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
+            self._recover_commands(conn, "claimed_at <= ?", (current_time - COMMAND_CLAIM_TIMEOUT_SECONDS,), current_time)
             row = conn.execute(
                 "SELECT * FROM task_commands WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
             ).fetchone()
@@ -3826,10 +4021,10 @@ class TaskStore:
             cursor = conn.execute(
                 """
                 UPDATE task_commands
-                SET status = 'claimed', claim_token = ?, claimed_by = ?, claimed_at = ?, updated_at = ?
+                SET status = 'claimed', claim_token = ?, claimed_by = ?, claimed_at = ?, updated_at = ?, result_json = ?
                 WHERE id = ? AND status = 'pending'
                 """,
-                (token, str(owner), current_time, current_time, int(row["id"])),
+                (token, str(owner), current_time, current_time, _COMMAND_UNAPPLIED, int(row["id"])),
             )
             if cursor.rowcount != 1:
                 return None
@@ -3850,9 +4045,9 @@ class TaskStore:
                 """
                 UPDATE task_commands
                 SET status = 'completed', result_json = ?, updated_at = ?
-                WHERE id = ? AND claim_token = ? AND status = 'claimed'
+                WHERE id = ? AND claim_token = ? AND status = 'claimed' AND claimed_at > ?
                 """,
-                (self._operation_json(result or {}), current_time, int(command_id), str(claim_token)),
+                (self._operation_json(result or {}), current_time, int(command_id), str(claim_token), current_time - COMMAND_CLAIM_TIMEOUT_SECONDS),
             )
         return int(cursor.rowcount or 0) == 1
 
@@ -3869,9 +4064,9 @@ class TaskStore:
                 """
                 UPDATE task_commands
                 SET status = 'failed', error = ?, updated_at = ?
-                WHERE id = ? AND claim_token = ? AND status = 'claimed'
+                WHERE id = ? AND claim_token = ? AND status = 'claimed' AND claimed_at > ?
                 """,
-                (str(error), current_time, int(command_id), str(claim_token)),
+                (str(error), current_time, int(command_id), str(claim_token), current_time - COMMAND_CLAIM_TIMEOUT_SECONDS),
             )
         return int(cursor.rowcount or 0) == 1
 
@@ -3884,6 +4079,18 @@ class TaskStore:
             )
         return int(cursor.rowcount or 0)
 
+    def _recover_runner_work(self, conn, previous_owner: str, current_time: float) -> None:
+        self._recover_commands(conn, "claimed_by = ?", (previous_owner,), current_time)
+        # The old process can still be blocked in remote I/O. Quarantine
+        # its stage and rotate its claim before granting the new lease.
+        lost = conn.execute(
+            "SELECT id, claim_token FROM tasks WHERE claimed_by = ? AND status = 'running'",
+            (previous_owner,),
+        ).fetchall()
+        with self._shared_connection(conn):
+            for task in lost:
+                self.flag_claim_lost(task['id'], previous_owner, task['claim_token'], now=current_time)
+
     def acquire_runner_lease(self, owner: str, now: float | None = None, ttl_seconds: int = 30) -> str | None:
         current_time = time.time() if now is None else float(now)
         token = str(uuid.uuid4())
@@ -3893,6 +4100,8 @@ class TaskStore:
             row = conn.execute("SELECT * FROM runner_leases WHERE name = 'task_runner'").fetchone()
             if row is not None and float(row["expires_at"] or 0) > current_time:
                 return None
+            if row is not None:
+                self._recover_runner_work(conn, str(row["owner"]), current_time)
             conn.execute(
                 """
                 INSERT INTO runner_leases (name, owner, token, acquired_at, renew_at, expires_at)
@@ -3922,19 +4131,23 @@ class TaskStore:
                 """
                 UPDATE runner_leases
                 SET renew_at = ?, expires_at = ?
-                WHERE name = 'task_runner' AND owner = ? AND token = ?
+                WHERE name = 'task_runner' AND owner = ? AND token = ? AND expires_at > ?
                 """,
-                (current_time, expires, str(owner), str(token)),
+                (current_time, expires, str(owner), str(token), current_time),
             )
         return int(cursor.rowcount or 0) == 1
 
-    def release_runner_lease(self, owner: str, token: str) -> bool:
+    def release_runner_lease(self, owner: str, token: str, now: float | None = None) -> bool:
+        current_time = time.time() if now is None else float(now)
         with self._lock, self._connection() as conn:
-            cursor = conn.execute(
+            self._begin_immediate(conn)
+            released = conn.execute(
                 "DELETE FROM runner_leases WHERE name = 'task_runner' AND owner = ? AND token = ?",
                 (str(owner), str(token)),
-            )
-        return int(cursor.rowcount or 0) == 1
+            ).rowcount == 1
+            if released:
+                self._recover_runner_work(conn, str(owner), current_time)
+            return released
 
     def write_facts(
         self,
@@ -3964,7 +4177,7 @@ class TaskStore:
             ),
         )
         with self._lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate(conn)
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if row is None:
                 return {}
@@ -4008,6 +4221,14 @@ class WorkflowRowAdapter:
         facts = self._tasks.workflow_facts(int(row_id))
         return facts or None
 
+    def row_for_task(self, task: TaskSnapshot) -> dict[str, Any]:
+        row = self.find_by_id(task.id)
+        if not row or any(str(row.get(key) or "") != str(getattr(task, key, "") or "") for key in (
+            "source_type", "source_key", "share_code", "receive_code",
+        )):
+            raise ValueError(f"workflow task identity changed: {task.id}")
+        return row
+
     def find_by_key(self, key: Any) -> dict[str, Any] | None:
         share_code = str(getattr(key, "share_code", "") or "")
         receive_code = str(getattr(key, "receive_code", "") or "")
@@ -4020,19 +4241,19 @@ class WorkflowRowAdapter:
         share_code = str(getattr(key, "share_code", "") or "")
         receive_code = str(getattr(key, "receive_code", "") or "")
         task = self._tasks.upsert_task(share_code, receive_code, str(url or ""))
-        media: dict[str, Any] = {}
+        media: dict[str, Any] = {"cms_submission_status": str(status or "")}
         if title:
             media["title"] = str(title)
         if cms_task_id:
             media["cms_task_id"] = str(cms_task_id)
-        if media:
-            self.write_facts(int(task.id), media=media)
+        self.write_facts(int(task.id), media=media)
         return self._tasks.workflow_facts(int(task.id))
 
     def update_status(self, row_id: int, status: str, title: str | None = None, last_error: str | None = None) -> dict[str, Any] | None:
+        media = {"cms_submission_status": str(status or "")}
         if title:
-            return self.write_facts(int(row_id), media={"title": str(title)})
-        return self.find_by_id(row_id)
+            media["title"] = str(title)
+        return self.write_facts(int(row_id), media=media)
 
     def update_category(self, row_id: int, choice: str | None, status: str) -> dict[str, Any] | None:
         media = {"recognition_status": str(status or "")}
@@ -4085,6 +4306,7 @@ class WorkflowRowAdapter:
             "share_validation_status": "validation_status",
             "share_validation_error": "validation_error",
             "share_sync_status": "share_sync_status",
+            "workflow_phase": "workflow_phase",
         }
         share = {dest: str(fields[src]) for src, dest in mapping.items() if fields.get(src) is not None}
         if not share:
@@ -4122,6 +4344,137 @@ class WorkflowRowAdapter:
     def reset_self_share_for_update(self, row_id: int) -> dict[str, Any] | None:
         self._tasks._clear_reprocess_facts(int(row_id), preserve_received_snapshot=True)
         return self.find_by_id(row_id)
+
+    def start_series_update_child(
+        self,
+        target: TaskSnapshot,
+        key: Any,
+        url: str,
+        chat_id: str,
+        *,
+        recognition: dict[str, Any],
+        title: str,
+        tmdb_id: str,
+        category: str,
+        source: str,
+    ) -> tuple[TaskSnapshot | None, str]:
+        share_code = str(getattr(key, "share_code", "") or "")
+        receive_code = str(getattr(key, "receive_code", "") or "")
+        now = time.time()
+        with self._tasks._lock, self._tasks._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            parent = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(target.id),)).fetchone()
+            if (
+                parent is None
+                or str(parent["current_stage"] or "") != TaskStage.CLEANED.value
+                or str(parent["status"] or "") != TaskStatus.SUCCEEDED.value
+                or str(parent["claimed_by"] or "").strip()
+                or float(parent["updated_at"] or 0) != float(target.updated_at)
+                or str(parent["source_type"] or "share") != str(target.source_type or "share")
+                or str(parent["share_code"] or "") != str(target.share_code or "")
+                or str(parent["receive_code"] or "") != str(target.receive_code or "")
+            ):
+                return None, "not_eligible"
+            if str(target.share_code or "") == share_code and str(target.receive_code or "") == receive_code:
+                return None, "not_eligible"
+            child = conn.execute(
+                "SELECT * FROM tasks WHERE share_code = ? AND receive_code = ? AND COALESCE(archived_at, 0) = 0 ORDER BY CASE WHEN source_type = 'share' THEN 0 ELSE 1 END LIMIT 1",
+                (share_code, receive_code),
+            ).fetchone()
+            if child is not None and str(child["source_type"] or "share") != "share":
+                return None, "source_conflict"
+            if child is None:
+                conn.execute(
+                    "INSERT INTO tasks (source_type, source_key, share_code, receive_code, url, chat_id, current_stage, status, metadata_json, next_run_at, created_at, updated_at) VALUES ('share', ?, ?, ?, ?, ?, ?, ?, ?, -1, ?, ?)",
+                    (f"share:{share_code}:{receive_code}", share_code, receive_code, str(url or ""), str(chat_id or ""), TaskStage.RECEIVED.value, TaskStatus.PENDING.value, "{}", now, now),
+                )
+                child = conn.execute(
+                    "SELECT * FROM tasks WHERE source_type = 'share' AND share_code = ? AND receive_code = ? AND COALESCE(archived_at, 0) = 0",
+                    (share_code, receive_code),
+                ).fetchone()
+            if child is None:
+                return None, "failed"
+            child_id = int(child["id"])
+            try:
+                child_metadata = json.loads(str(child["metadata_json"] or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                child_metadata = {}
+            if not isinstance(child_metadata, dict):
+                child_metadata = {}
+            parent_value = child_metadata.get("series_update_parent_task_id")
+            if parent_value not in (None, ""):
+                try:
+                    if int(parent_value) != int(target.id):
+                        return None, "source_conflict"
+                except (TypeError, ValueError):
+                    return None, "source_conflict"
+                if str(child["status"] or "") in {TaskStatus.PENDING.value, TaskStatus.RUNNING.value} and float(child["next_run_at"] if child["next_run_at"] is not None else -1) >= 0:
+                    return self._tasks._snapshot(child), "already_started"
+            if str(child["claimed_by"] or "").strip() or str(child["claim_token"] or "").strip():
+                return None, "source_busy"
+            share = conn.execute("SELECT own_share_code FROM task_shares WHERE task_id = ?", (child_id,)).fetchone()
+            if (share and str(share["own_share_code"] or "").strip()) or str(child_metadata.get("own_share_code") or "").strip():
+                return None, "source_conflict"
+            previous_run = max(int(child_metadata.get("update_requested_run") or 0), int(child_metadata.get("update_received_run") or 0))
+            update_run = previous_run + 1
+            parent_share = conn.execute("SELECT own_share_code FROM task_shares WHERE task_id = ?", (int(target.id),)).fetchone()
+            patch = {
+                "strm_mode": "shared",
+                "series_update_parent_task_id": int(target.id),
+                "series_update_parent_submission_id": int(target.id),
+                "submission_id": child_id,
+                "update_requested_run": update_run,
+                "update_received_run": update_run - 1,
+                "update_started_at": now,
+                "previous_own_share_code": str(parent_share["own_share_code"] or "") if parent_share else "",
+                "force_reprocess": True,
+                "reprocess_started_at": now,
+                "recognition": recognition,
+                "title": title,
+                "tmdb_id": tmdb_id,
+                "category": category,
+                "type": "tv",
+            }
+            metadata_json = self._tasks._merge_metadata(
+                child["metadata_json"],
+                patch,
+                reprocess_delete_keys_for(self._tasks._snapshot(child)) + (
+                    "series_update_checkpoint",
+                    "poster_path",
+                    "backdrop_path",
+                    "overview",
+                    "genres",
+                    "vote_average",
+                    "release_date",
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE tasks SET url = ?, chat_id = COALESCE(NULLIF(?, ''), chat_id),
+                    title = ?, tmdb_id = ?, category = ?, submission_id = id,
+                    current_stage = ?, status = ?, error_type = '', error_summary = '',
+                    metadata_json = ?, next_run_at = 0, claimed_by = '', claimed_at = 0,
+                    claim_token = '', claim_heartbeat_at = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (str(url or child["url"] or ""), chat_id, title, tmdb_id, category,
+                 TaskStage.RECEIVED.value, TaskStatus.PENDING.value, metadata_json, now, child_id),
+            )
+            for table in ("task_media", "task_shares", "task_moves", "task_emby", "task_cleanups", "task_probes", "task_targets"):
+                conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (child_id,))
+            conn.execute(
+                """
+                INSERT INTO task_media (task_id, title, media_type, tmdb_id, category, recognition_status, recognition_json)
+                VALUES (?, ?, 'tv', ?, ?, 'selected', ?)
+                """,
+                (child_id, title, tmdb_id, category, json.dumps(recognition, ensure_ascii=False, sort_keys=True)),
+            )
+            conn.execute(
+                "INSERT INTO task_events (task_id, stage, status, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                (child_id, TaskStage.RECEIVED.value, TaskStatus.PENDING.value, f"{source}绑定历史剧集，子任务已入队", now),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (child_id,)).fetchone()
+        return (self._tasks._snapshot_with_facts(updated), "started") if updated else (None, "failed")
 
     def delete_submission(self, row_id: int) -> bool:
         return True
@@ -4169,4 +4522,8 @@ class WorkflowRowAdapter:
         return self._tasks.mark_invalid_share_cleaned(int(row_id), reason)
 
     def claim_self_share_restore_sync(self, row_id: int, retry_seconds: float = 60, now: float | None = None) -> bool:
-        return self._tasks.claim_self_share_restore_sync(row_id, retry_seconds=retry_seconds, now=now)
+        return self._tasks.claim_self_share_restore_sync(
+            row_id, retry_seconds=retry_seconds, now=now,
+            claimed_by=self._claimed_by if row_id == self._claim_task_id else "",
+            claim_token=self._claim_token if row_id == self._claim_task_id else "",
+        )

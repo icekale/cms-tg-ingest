@@ -39,6 +39,10 @@ class P115SharePendingError(RuntimeError):
     """Raised when 115 accepts share creation but has not issued a share code."""
 
 
+class P115IncompleteListingError(RuntimeError):
+    """The directory changed while paging or the server ignored the offset."""
+
+
 class P115CloudOutputPendingError(RuntimeError):
     """Raised when a completed cloud task has no visible output children yet."""
 
@@ -183,6 +187,27 @@ def p115_residue_parent_id(item: dict[str, Any]) -> str:
 def p115_item_id(item: dict[str, Any]) -> str:
     """Return the local ID for either a file record or a folder record."""
     return p115_residue_file_id(item) if item.get("fid") else p115_file_id(item)
+
+
+def list_directory_files(list_page, parent_id: str, *, limit: int = 500, **kwargs) -> list[dict[str, Any]]:
+    """Read to the final page; missing, mismatched or repeated rows make the snapshot uncertain."""
+    page_size = max(1, min(int(limit), 500))
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while True:
+        # Older clients have no offset argument; a short first page is still complete.
+        offset = {"offset": len(items)} if items else {}
+        page = list_page(parent_id, limit=page_size, **offset, **kwargs)
+        if not isinstance(page, list) or len(page) > page_size:
+            raise P115IncompleteListingError("115 returned an invalid directory page")
+        for item in page:
+            fid = p115_item_id(item) if isinstance(item, dict) else ""
+            if not fid or fid in seen or p115_item_parent_id(item) not in {"", parent_id}:
+                raise P115IncompleteListingError("115 directory listing changed or contains invalid rows")
+            seen.add(fid)
+            items.append(item)
+        if len(page) < page_size:
+            return items
 
 
 def p115_item_parent_id(item: dict[str, Any]) -> str:
@@ -953,17 +978,15 @@ class P115WebClient:
         )
         existing_file_ids: list[str] = []
         snapshot_complete = False
+        snapshot_truncated = False
         if snapshot_all_targets or has_tmdb_hint:
-            # A share snapshot ID is not a local file ID. Capture the target
-            # root before receiving so a later same-name lookup cannot select
-            # an older file already waiting in the pending directory.
-            existing_items = self.list_files(str(target_cid), limit=500, use_cache=False)
-            existing_file_ids = [
-                file_id
-                for file_id in (p115_item_id(item) for item in existing_items)
-                if file_id
-            ]
-            snapshot_complete = len(existing_items) < 500
+            try:
+                existing_items = self.list_files_all(str(target_cid))
+            except P115IncompleteListingError:
+                snapshot_truncated = True
+            else:
+                existing_file_ids = [p115_item_id(item) for item in existing_items]
+                snapshot_complete = True
         return {
             "share_code": str(share_code),
             "receive_code": str(receive_code),
@@ -973,6 +996,7 @@ class P115WebClient:
             "title": title,
             "target_pre_call_file_ids": existing_file_ids,
             "target_snapshot_complete": snapshot_complete,
+            "target_snapshot_truncated": snapshot_truncated,
         }
 
     @staticmethod
@@ -1016,6 +1040,8 @@ class P115WebClient:
         }
 
     def execute_prepared_share_receive(self, intent: dict[str, Any]) -> dict[str, Any]:
+        if intent.get("target_snapshot_truncated"):
+            return self._prepared_share_receive_result(intent, {}, [])
         source_items = self._prepared_share_source_items(intent)
         file_ids = [p115_share_item_id(item) for item in source_items]
         if not file_ids:
@@ -1047,7 +1073,7 @@ class P115WebClient:
             return None
         source_items = self._prepared_share_source_items(intent)
         target_cid = str(intent.get("target_cid") or "").strip()
-        current_items = self.list_files(target_cid, limit=500)
+        current_items = self.list_files_all(target_cid, limit=500)
         received_items = self._resolve_received_root_items(
             source_items,
             {"data": current_items},
@@ -1126,7 +1152,7 @@ class P115WebClient:
             return []
         if not candidates and (has_tmdb_hint or require_new):
             try:
-                for item in self.list_files(str(target_cid), limit=500):
+                for item in self.list_files_all(str(target_cid), limit=500):
                     normalized = self._normalized_received_item(item, target_cid)
                     if not normalized or normalized["file_id"] in excluded_ids:
                         continue
@@ -1134,6 +1160,8 @@ class P115WebClient:
                     if key not in seen:
                         seen.add(key)
                         candidates.append(normalized)
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to resolve local 115 receive output items", exc_info=True)
 
@@ -1277,9 +1305,10 @@ class P115WebClient:
         if not output_id:
             raise RuntimeError("115 cloud download completed without an output file id")
 
-        raw = status.get("raw") if isinstance(status.get("raw"), dict) else {}
-        explicit = raw if raw.get("fid") and p115_file_name(raw) else status
-        children = [explicit] if explicit.get("fid") and p115_file_name(explicit) else self.list_files(output_id, limit=500)
+        raw_value = status.get("raw")
+        raw: dict[str, Any] = raw_value if isinstance(raw_value, dict) else {}
+        explicit: dict[str, Any] = raw if raw.get("fid") and p115_file_name(raw) else status
+        children = [explicit] if explicit.get("fid") and p115_file_name(explicit) else self.list_files_all(output_id, limit=500)
         if not children:
             raise P115CloudOutputPendingError("115 云下载已完成，输出文件仍在生成")
 
@@ -1317,7 +1346,7 @@ class P115WebClient:
         if not items:
             raise P115CloudOutputPendingError("115 云下载没有可移动的输出文件")
 
-        existing_ids = {p115_item_id(item) for item in self.list_files(target, limit=500)}
+        existing_ids = {p115_item_id(item) for item in self.list_files_all(target, limit=500)}
         normalized = []
         for raw in items:
             file_id = str(raw.get("file_id") or "").strip()
@@ -1379,6 +1408,9 @@ class P115WebClient:
         path = resp.get("path") or []
         return [item for item in path if isinstance(item, dict)]
 
+    def list_files_all(self, parent_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        return list_directory_files(self.list_files, parent_id, limit=limit, use_cache=False)
+
     def file_info(self, file_id: str) -> dict[str, Any] | None:
         file_id = str(file_id or "").strip()
         if not file_id:
@@ -1386,13 +1418,23 @@ class P115WebClient:
         resp = self._request(
             "https://webapi.115.com/files/get_info",
             params={"file_id": file_id},
+            use_cache=False,
         )
-        self._ensure_state(resp, "115 file info failed")
+        try:
+            self._ensure_state(resp, "115 file info failed")
+        except P115RiskControlError:
+            raise
+        except RuntimeError as exc:
+            if str(exc).strip().casefold() in {"file not found", "文件不存在", "文件已不存在", "文件已删除", "文件不存在或已删除"}:
+                return None
+            raise
         data = resp.get("data")
-        items = iter_items(data)
-        if items:
-            return items[0]
-        return data if isinstance(data, dict) else None
+        if resp.get("state") is True and data == []:
+            return None
+        for item in [*iter_items(data), _as_mapping(data)]:
+            if p115_item_id(item) == file_id and p115_item_parent_id(item):
+                return item
+        raise RuntimeError("115 file info did not identify the requested file and parent")
 
     def file_exists_in_parent(self, file_id: str, parent_id: str) -> bool:
         expected_id = str(file_id or "").strip()

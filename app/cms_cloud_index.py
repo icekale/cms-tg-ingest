@@ -294,17 +294,17 @@ class CmsCloudDataIndex:
             return None
         return expected
 
-    def has_file_id(self, file_id: str) -> bool:
-        file_id = str(file_id or "").strip()
-        if not file_id or not self.db_path.is_file():
-            return False
+    def has_file_id(self, file_id: str) -> bool | None:
+        """True: present, False: confirmed absent, None: the index could not be queried."""
+        if not (file_id := str(file_id or "").strip()):
+            return None
         try:
             with sqlite_connection(
                 f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, read_only=True
             ) as conn:
                 return conn.execute("SELECT 1 FROM cloud_data WHERE fid = ? LIMIT 1", (file_id,)).fetchone() is not None
         except (OSError, sqlite3.Error):
-            return False
+            return None
 
     def folder_contains_cloud_output(self, folder: dict[str, Any], cloud_output_file_ids: list[str]) -> bool:
         """Whether a resolved media folder actually contains this task's cloud output.

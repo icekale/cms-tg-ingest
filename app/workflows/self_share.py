@@ -22,6 +22,7 @@ from app.clients.p115 import (
     P115WebClient,
     category_for_115_parent_id,
     is_p115_risk_control_message,
+    list_directory_files,
     normalize_cloud_status,
     p115_file_name,
     p115_is_folder,
@@ -1334,6 +1335,8 @@ class BridgeSelfShareTaskWorkflow:
         )
         try:
             identity = self._intake_identity_from_roots(received_items)
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to snapshot cloud intake identity task_id=%s", getattr(task, "id", ""), exc_info=True)
         else:
@@ -1359,6 +1362,8 @@ class BridgeSelfShareTaskWorkflow:
         )
 
     def _submission_row(self, task) -> dict[str, Any] | None:
+        if hasattr(self.store, "row_for_task"):
+            return self.store.row_for_task(task)
         submission_id = task.metadata.get("submission_id") or task.submission_id
         row = None
         if submission_id not in (None, ""):
@@ -1432,6 +1437,8 @@ class BridgeSelfShareTaskWorkflow:
             return names
         try:
             hits = self.p115.search_files(tmdb_id) or []
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to search dest videos tmdb=%s", tmdb_id, exc_info=True)
             return names
@@ -1446,6 +1453,8 @@ class BridgeSelfShareTaskWorkflow:
                 continue
             try:
                 children = self._p115_list_files(folder_id)
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to list dest videos dest=%s", folder_id, exc_info=True)
                 continue
@@ -1463,6 +1472,8 @@ class BridgeSelfShareTaskWorkflow:
                     continue
                 try:
                     episodes = self._p115_list_files(season_id)
+                except P115RiskControlError:
+                    raise
                 except Exception:
                     LOG.debug("Failed to list dest season dest=%s", season_id, exc_info=True)
                     continue
@@ -1644,6 +1655,8 @@ class BridgeSelfShareTaskWorkflow:
                 if roots:
                     try:
                         metadata["intake_identity"] = self._intake_identity_from_roots(roots)
+                    except P115RiskControlError:
+                        raise
                     except Exception:
                         return StageResult.defer(
                             "等待确认 115 接收后的本地文件",
@@ -1658,6 +1671,8 @@ class BridgeSelfShareTaskWorkflow:
 
         if operation is None:
             intent = self.p115.prepare_share_receive(task.share_code, task.receive_code, receive_cid)
+            if intent.get("target_snapshot_truncated"):
+                return StageResult.defer("等待接收目录清单稳定，暂不转存", _RECEIVE_RECOVERY_RETRY_SECONDS)
             intent = self._apply_receive_skip_filter(intent, task)
             if not [file_id for file_id in (intent.get("source_file_ids") or []) if str(file_id).strip()]:
                 return StageResult.needs_action(
@@ -1776,6 +1791,8 @@ class BridgeSelfShareTaskWorkflow:
         roots = received.get("received_items") or []
         try:
             metadata["intake_identity"] = self._intake_identity_from_roots(roots)
+        except P115RiskControlError:
+            raise
         except Exception:
             return StageResult.defer(
                 "等待确认 115 接收后的本地文件",
@@ -1860,7 +1877,9 @@ class BridgeSelfShareTaskWorkflow:
             # id. That baseline cannot safely distinguish old and new files.
             return []
         try:
-            items = self.p115.list_files(receive_cid, limit=500)
+            items = self._p115_list_files(receive_cid)
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to recover received item for explicit TMDB hint", exc_info=True)
             return []
@@ -2056,11 +2075,8 @@ class BridgeSelfShareTaskWorkflow:
     ) -> dict[str, Any] | None:
         dest = str(dest or "").strip()
         candidates = [item for item in folder_hits if isinstance(item, dict)]
-        if dest and hasattr(self.p115, "search_files"):
-            try:
-                candidates.extend(self.p115.search_files(dest) or [])
-            except Exception:
-                LOG.debug("Failed to search dest folder dest=%s", dest, exc_info=True)
+        if dest and not any(p115_item_id(item) == dest and p115_is_folder(item) for item in candidates) and hasattr(self.p115, "search_files"):
+            candidates.extend(self.p115.search_files(dest) or [])
         folder_hit = next(
             (
                 item
@@ -2098,6 +2114,8 @@ class BridgeSelfShareTaskWorkflow:
         if hasattr(self.p115, "folder_path"):
             try:
                 path = self.p115.folder_path(dest) or []
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to read dest folder path dest=%s", dest, exc_info=True)
                 path = None
@@ -2108,6 +2126,8 @@ class BridgeSelfShareTaskWorkflow:
         if hasattr(self.p115, "file_exists_in_parent"):
             try:
                 direct_result = bool(self.p115.file_exists_in_parent(dest, receive_cid))
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to check dest under receive_cid dest=%s", dest, exc_info=True)
         if direct_result is True:
@@ -2121,7 +2141,9 @@ class BridgeSelfShareTaskWorkflow:
             parent_id = queue[index]
             index += 1
             try:
-                items = self._p115_list_files(parent_id, limit=500)
+                items = self._p115_list_files(parent_id)
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to list receive descendants dest=%s parent=%s", dest, parent_id, exc_info=True)
                 return None
@@ -2134,8 +2156,6 @@ class BridgeSelfShareTaskWorkflow:
                 if item_id and p115_is_folder(item) and item_id not in seen:
                     seen.add(item_id)
                     queue.append(item_id)
-            if len(items) >= 500:
-                return None
         return False
 
     def _intake_dest_skips_tmdb_mismatch(self, folder_id: str, metadata: dict[str, Any] | None) -> bool:
@@ -2147,60 +2167,102 @@ class BridgeSelfShareTaskWorkflow:
         dest_id = str(identity.get("dest_id") or "").strip() if isinstance(identity, dict) else ""
         return bool(dest_id and str(folder_id or "").strip() == dest_id)
 
-    def _p115_list_files(self, parent_id: str, limit: int = 500, **_kwargs: Any) -> list[dict[str, Any]]:
-        try:
-            return self.p115.list_files(parent_id, limit=limit)
-        except TypeError:
-            return self.p115.list_files(parent_id)
+    def _p115_list_files(self, parent_id: str) -> list[dict[str, Any]]:
+        return list_directory_files(self.p115.list_files, parent_id)
 
-    def _enrich_folder_hits_from_file_parents(
-        self,
-        file_hits: list[dict[str, Any]],
-        folder_hits: list[dict[str, Any]],
-        expected_ids: list[str],
-    ) -> None:
-        if not hasattr(self.p115, "folder_path"):
-            return
-        folders = {p115_item_id(item) for item in folder_hits if p115_item_id(item)}
-        expected = {str(value) for value in expected_ids if str(value)}
-        parents = {
-            p115_item_parent_id(item)
-            for item in file_hits
-            if p115_item_id(item) in expected and p115_item_parent_id(item)
-        }
-        for parent_id in parents - folders:
-            try:
-                path = self.p115.folder_path(parent_id) or []
-            except Exception:
-                LOG.debug("Failed to read folder path parent=%s", parent_id, exc_info=True)
-                continue
-            for folder in path:
-                folder_id = p115_item_id(folder) or str(folder.get("cid") or "").strip()
-                if folder_id and folder_id not in {"0", "1"}:
-                    folder_hits.append(folder)
-                    folders.add(folder_id)
+    def _locate_intake_files(self, files, tmdb_id, source_parents):
+        """Resolve locations for one poll. Directory listings outrank search records."""
+        expected = {str(item["id"]).strip() for item in files if item.get("id")}
+        search = getattr(self.p115, "search_files", None)
+        detail = getattr(self.p115, "file_info", None)
+        folder_hits = list(search(tmdb_id) or []) if tmdb_id and search else []
+        tmdb_dest_ids = {p115_item_id(item) for item in folder_hits}
+        listed = {}
+        paths_read = set()
+        search_hits = {}
+        live_hits = {}
+        missing = set()
 
-    def _remaining_intake_file_ids(
-        self,
-        expected_ids: list[str],
-        file_hits: list[dict[str, Any]],
-    ) -> list[str]:
-        found = {p115_item_id(item) for item in file_hits if p115_item_id(item)}
-        remaining: list[str] = []
-        for file_id in expected_ids:
-            if file_id in found:
-                remaining.append(file_id)
+        def read_dir(parent):
+            if parent not in listed:
+                rows = self._p115_list_files(parent) if hasattr(self.p115, "list_files") else []
+                listed[parent] = rows
+                for row in rows:
+                    fid = p115_item_id(row)
+                    if fid in expected:
+                        actual = p115_item_parent_id(row)
+                        if actual and actual != parent:
+                            raise RuntimeError("115 directory listing returned a different parent")
+                        if fid in live_hits and p115_item_parent_id(live_hits[fid]) != parent:
+                            raise RuntimeError("115 file moved during directory scan")
+                        live_hits[fid] = row if actual else {**row, "pid": parent}
+                    elif p115_is_folder(row):
+                        folder_hits.append(row)
+            return listed[parent]
+
+        def scan_dest(dest):
+            for row in read_dir(dest):
+                if p115_is_folder(row) and is_season_folder_name(p115_file_name(row)):
+                    read_dir(p115_item_id(row))
+
+        def folder_for_parent(parent):
+            folder = next((item for item in folder_hits if p115_item_id(item) == parent), None)
+            if folder is None and parent and parent not in paths_read and hasattr(self.p115, "folder_path"):
+                paths_read.add(parent)
+                folder_hits.extend(item for item in self.p115.folder_path(parent) or [] if p115_item_id(item) not in {"", "0", "1"})
+                folder = next((item for item in folder_hits if p115_item_id(item) == parent), None)
+            return folder or {}
+
+        for item in list(folder_hits):
+            fid = p115_item_id(item)
+            if fid and fid not in source_parents and p115_is_folder(item) and not is_season_folder_name(p115_file_name(item)):
+                scan_dest(fid)
+
+        for item in files:
+            fid = str(item.get("id") or "").strip()
+            if not fid or fid in live_hits or fid in missing:
                 continue
-            info = None
-            if hasattr(self.p115, "file_info"):
-                try:
-                    info = self.p115.file_info(file_id)
-                except Exception:
-                    LOG.debug("Failed to read intake file info id=%s", file_id, exc_info=True)
-                    info = None
-            if isinstance(info, dict):
-                remaining.append(file_id)
-        return remaining
+            name = str(item.get("name") or "").strip()
+            hits = (search(name) or []) if fid not in search_hits and name and search else []
+            for hit in hits:
+                hit_id = p115_item_id(hit)
+                if hit_id in expected and hit_id not in live_hits:
+                    search_hits.setdefault(hit_id, []).append(hit)
+            matches = search_hits.get(fid, [])
+            parents = {p115_item_parent_id(hit) for hit in matches if p115_item_parent_id(hit)}
+            suspect = len(parents) != 1 or bool(parents & source_parents)
+            for parent in sorted(parents):
+                folder = folder_for_parent(parent)
+                dest = p115_item_parent_id(folder) if is_season_folder_name(p115_file_name(folder)) else parent
+                if parent in source_parents or dest in source_parents or p115_item_parent_id(folder) in source_parents:
+                    suspect = True
+                    read_dir(parent)
+                elif dest and (len(expected) > 1 or suspect):
+                    scan_dest(dest)
+            # A directory containing other records but not this ID contradicts
+            # its index hit. Ask for detail rather than binding the stale parent.
+            if any(listed.get(parent) for parent in parents) and fid not in live_hits:
+                suspect = True
+            if fid in live_hits or not suspect:
+                continue
+            if detail:
+                info = detail(fid)
+                if info is None:
+                    missing.add(fid)
+                elif isinstance(info, dict) and p115_item_id(info) == fid and p115_item_parent_id(info):
+                    live_hits[fid] = info
+                    if expected - live_hits.keys() - missing:
+                        read_dir(p115_item_parent_id(info))
+                else:
+                    raise RuntimeError("115 file info did not identify the requested file and parent")
+            elif not matches and search:
+                search_hits[fid] = [hit for hit in search(fid) or [] if p115_item_id(hit) == fid]
+
+        hits = [hit for fid, rows in search_hits.items() if fid not in live_hits and fid not in missing for hit in rows]
+        hits.extend(live_hits.values())
+        for parent in {p115_item_parent_id(hit) for hit in hits}:
+            folder_for_parent(parent)
+        return hits, folder_hits, tmdb_dest_ids, missing - live_hits.keys()
 
     def _intake_expected_files_located(
         self,
@@ -2216,11 +2278,7 @@ class BridgeSelfShareTaskWorkflow:
             return True
         if not hasattr(self.p115, "list_files"):
             return False
-        try:
-            found.update(collect_file_ids_under_dest(dest, self._p115_list_files))
-        except Exception:
-            LOG.debug("Failed to list dest children dest=%s", dest, exc_info=True)
-            return False
+        found.update(collect_file_ids_under_dest(dest, self.p115.list_files))
         return expected <= found
 
     def _excluded_dest_confirmed(self, dest: str, expected_ids: list[str]) -> bool:
@@ -2231,23 +2289,15 @@ class BridgeSelfShareTaskWorkflow:
         expected = {str(value) for value in expected_ids if str(value)}
         if not expected or not dest or not hasattr(self.p115, "list_files"):
             return False
-        try:
-            found = collect_file_ids_under_dest(dest, self._p115_list_files)
-        except Exception:
-            LOG.debug("Failed to verify excluded dest children dest=%s", dest, exc_info=True)
-            return False
-        return bool(expected & found)
+        found = collect_file_ids_under_dest(dest, self.p115.list_files)
+        return expected <= found
 
     def _dest_path_parts(self, dest: str) -> list[dict[str, Any]]:
         """实时读 dest 的祖先路径（含 dest 自身），读不到返回空列表。"""
         dest = str(dest or "").strip()
         if not dest or not hasattr(self.p115, "folder_path"):
             return []
-        try:
-            path = self.p115.folder_path(dest) or []
-        except Exception:
-            LOG.debug("Failed to read dest path dest=%s", dest, exc_info=True)
-            return []
+        path = self.p115.folder_path(dest) or []
         return [item for item in path if isinstance(item, dict)]
 
     def _dest_path_text(self, path: list[dict[str, Any]]) -> str:
@@ -2391,17 +2441,28 @@ class BridgeSelfShareTaskWorkflow:
         if parent_id in excluded:
             return True
         if hasattr(self.p115, "folder_path"):
-            try:
-                path = self.p115.folder_path(dest) or []
-            except Exception:
-                LOG.debug("Failed to read dest ancestors dest=%s", dest, exc_info=True)
-                path = []
+            path = self.p115.folder_path(dest) or []
             path_ids = {p115_item_id(item) for item in path if isinstance(item, dict)}
             if path_ids & excluded:
                 return True
         return False
 
     def _resolve_intake_dest_folders(
+        self,
+        stage_metadata: dict[str, Any],
+        recognition: dict[str, Any],
+        own_share_file_id: str = "",
+        receive_cid: str = "",
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
+        try:
+            return self._resolve_intake_locations(stage_metadata, recognition, own_share_file_id, receive_cid)
+        except P115RiskControlError:
+            raise  # The runner persists the global cooldown and original Retry-After.
+        except Exception:
+            LOG.debug("115 intake location lookup failed", exc_info=True)
+            return INCOMPLETE, [], None
+
+    def _resolve_intake_locations(
         self,
         stage_metadata: dict[str, Any],
         recognition: dict[str, Any],
@@ -2441,10 +2502,7 @@ class BridgeSelfShareTaskWorkflow:
         if persisted_dest and self._intake_expected_files_located(persisted_dest, expected_ids, []):
             path: list[dict[str, Any]] = []
             if hasattr(self.p115, "folder_path"):
-                try:
-                    path = self.p115.folder_path(persisted_dest) or []
-                except Exception:
-                    LOG.debug("Failed to read persisted dest path dest=%s", persisted_dest, exc_info=True)
+                path = self.p115.folder_path(persisted_dest) or []
             folder_hit = next((item for item in path if p115_item_id(item) == persisted_dest), None)
             folder = {
                 "file_id": persisted_dest,
@@ -2468,182 +2526,21 @@ class BridgeSelfShareTaskWorkflow:
                 return INCOMPLETE, [], None
             target = self._organized_target_for_dest(persisted_dest, expected_ids, folder, recognition)
             return persisted_dest, [target], {**identity, "dest_id": persisted_dest}
-        file_hits: list[dict[str, Any]] = []
-        folder_hits: list[dict[str, Any]] = []
-        tmdb_search_failed = False
-        if hasattr(self.p115, "search_files"):
-            tmdb_id = str(stage_metadata.get("tmdb_hint_id") or recognition.get("tmdb_id") or "").strip()
-            if tmdb_id:
-                try:
-                    folder_hits.extend(self.p115.search_files(tmdb_id) or [])
-                except Exception:
-                    tmdb_search_failed = True
-                    LOG.debug("Failed to search intake tmdb_id=%s", tmdb_id, exc_info=True)
-        tmdb_dest_ids = {p115_item_id(item) for item in folder_hits if p115_item_id(item)}
-        if folder_hits and hasattr(self.p115, "list_files"):
-            dest_children: list[dict[str, Any]] = []
-            for item in list(folder_hits):
-                folder_id = p115_item_id(item)
-                if not folder_id or folder_id == receive_cid or folder_id in root_ids or folder_id in excluded_dest_ids:
-                    continue
-                if not p115_is_folder(item) or is_season_folder_name(p115_file_name(item)):
-                    continue
-                try:
-                    children = self._p115_list_files(folder_id)
-                except Exception:
-                    LOG.debug("Failed to list dest children dest=%s", folder_id, exc_info=True)
-                    continue
-                for child in children or []:
-                    if not isinstance(child, dict):
-                        continue
-                    dest_children.append(child)
-                    if not (p115_is_folder(child) and is_season_folder_name(p115_file_name(child))):
-                        continue
-                    season_id = p115_item_id(child)
-                    if not season_id:
-                        continue
-                    try:
-                        dest_children.extend(
-                            episode
-                            for episode in (self._p115_list_files(season_id) or [])
-                            if isinstance(episode, dict)
-                        )
-                    except Exception:
-                        LOG.debug("Failed to list season children dest=%s", season_id, exc_info=True)
-            folder_hits.extend(dest_children)
-            file_hits.extend(dest_children)
-        def expand_candidate_destinations(current: dict[str, list[str]] | None) -> dict[str, list[str]] | None:
-            if current:
-                return current
-            folder_map = {p115_item_id(item): item for item in folder_hits if p115_item_id(item)}
-            expected_set = set(expected_ids)
-            candidate_dest_ids: set[str] = set()
-            for item in file_hits:
-                if p115_item_id(item) not in expected_set:
-                    continue
-                parent_id = p115_item_parent_id(item)
-                parent = folder_map.get(parent_id) or {}
-                candidate = p115_item_parent_id(parent) if is_season_folder_name(p115_file_name(parent)) else parent_id
-                if candidate:
-                    candidate_dest_ids.add(candidate)
-            for candidate in sorted(candidate_dest_ids):
-                if candidate in root_ids or candidate == receive_cid or candidate in excluded_dest_ids:
-                    continue
-                try:
-                    children = self._p115_list_files(candidate)
-                except Exception:
-                    LOG.debug("Failed to list candidate dest dest=%s", candidate, exc_info=True)
-                    continue
-                folder_hits.extend(item for item in children if isinstance(item, dict))
-                file_hits.extend(item for item in children if isinstance(item, dict))
-                for child in children:
-                    if not isinstance(child, dict) or not p115_is_folder(child):
-                        continue
-                    season_id = p115_item_id(child)
-                    if not season_id or not is_season_folder_name(p115_file_name(child)):
-                        continue
-                    try:
-                        episodes = self._p115_list_files(season_id)
-                    except Exception:
-                        LOG.debug("Failed to list candidate season dest=%s season=%s", candidate, season_id, exc_info=True)
-                        continue
-                    file_hits.extend(item for item in episodes if isinstance(item, dict))
-                current = dest_file_ids_from_hits(
-                    file_hits=file_hits,
-                    folder_hits=folder_hits,
-                    expected_ids=expected_ids,
-                )
-                if current is None or current:
-                    break
-            return current
-
-        grouped: dict[str, list[str]] | None = {}
-        if hasattr(self.p115, "search_files"):
-            for item in files:
-                name = str(item.get("name") or "").strip()
-                if name:
-                    try:
-                        file_hits.extend(self.p115.search_files(name) or [])
-                    except Exception:
-                        LOG.debug("Failed to search intake file name=%s", name, exc_info=True)
-                self._enrich_folder_hits_from_file_parents(file_hits, folder_hits, expected_ids)
-                grouped = dest_file_ids_from_hits(
-                    file_hits=file_hits,
-                    folder_hits=folder_hits,
-                    expected_ids=expected_ids,
-                )
-                grouped = expand_candidate_destinations(grouped)
-                if grouped is None or grouped:
-                    break
-            found_ids = {p115_item_id(item) for item in file_hits if p115_item_id(item)}
-            for file_id in expected_ids:
-                if grouped or file_id in found_ids:
-                    continue
-                hits: list[dict[str, Any]] = []
-                info = None
-                if hasattr(self.p115, "file_info"):
-                    try:
-                        info = self.p115.file_info(file_id)
-                    except Exception:
-                        LOG.debug("Failed to read intake file info id=%s", file_id, exc_info=True)
-                if isinstance(info, dict):
-                    hits = [info]
-                else:
-                    try:
-                        hits = self.p115.search_files(file_id) or []
-                    except Exception:
-                        LOG.debug("Failed to search intake file id=%s", file_id, exc_info=True)
-                if not hits:
-                    continue
-                file_hits.extend(hits)
-                found_ids.update(p115_item_id(item) for item in hits if p115_item_id(item))
-                self._enrich_folder_hits_from_file_parents(file_hits, folder_hits, expected_ids)
-                grouped = dest_file_ids_from_hits(
-                    file_hits=file_hits,
-                    folder_hits=folder_hits,
-                    expected_ids=expected_ids,
-                )
-                grouped = expand_candidate_destinations(grouped)
-                if grouped is None or grouped:
-                    break
-        grouped = expand_candidate_destinations(grouped)
+        tmdb_id = str(stage_metadata.get("tmdb_hint_id") or recognition.get("tmdb_id") or "").strip()
+        file_hits, folder_hits, tmdb_dest_ids, missing = self._locate_intake_files(
+            files, tmdb_id, root_ids | excluded_dest_ids,
+        )
+        if missing:
+            removed = {str(item.get("name") or "").strip() for item in files if str(item.get("id")) in missing}
+            files = [item for item in files if str(item.get("id")) not in missing]
+            expected_ids = [fid for fid in expected_ids if fid not in missing]
+            if not expected_ids:
+                return INCOMPLETE, [], None
+            skip_names = set(identity.get("intake_skip_names") or []) | (removed - {""})
+            identity = {**identity, "files": files, "intake_skip_names": sorted(skip_names)}
+        grouped = dest_file_ids_from_hits(file_hits=file_hits, folder_hits=folder_hits, expected_ids=expected_ids)
         if grouped is None:
             return CONFLICT, [], None
-        if not grouped:
-            remaining_ids = self._remaining_intake_file_ids(expected_ids, file_hits)
-            if remaining_ids != expected_ids:
-                remaining_set = set(remaining_ids)
-                dropped_names = [
-                    str(item.get("name") or "").strip()
-                    for item in files
-                    if str(item.get("id") or "").strip() not in remaining_set
-                    and str(item.get("name") or "").strip()
-                ]
-                files = [
-                    item
-                    for item in files
-                    if str(item.get("id") or "").strip() in remaining_set
-                ]
-                expected_ids = remaining_ids
-                skip_names = sorted(
-                    {
-                        str(name).strip()
-                        for name in list(identity.get("intake_skip_names") or []) + dropped_names
-                        if str(name).strip()
-                    }
-                )
-                identity = {**identity, "files": files, "intake_skip_names": skip_names}
-                if expected_ids:
-                    grouped = dest_file_ids_from_hits(
-                        file_hits=file_hits,
-                        folder_hits=folder_hits,
-                        expected_ids=expected_ids,
-                    )
-                    grouped = expand_candidate_destinations(grouped)
-                    if grouped is None:
-                        return CONFLICT, [], None
-        if tmdb_search_failed and grouped:
-            return INCOMPLETE, [], None
         if grouped:
             targets: list[dict[str, Any]] = []
             excluded_hits: list[dict[str, Any]] = []
@@ -2696,6 +2593,12 @@ class BridgeSelfShareTaskWorkflow:
                 if self._dest_is_receive_child(dest, receive_cid) is not False:
                     return INCOMPLETE, [], None
                 if self._dest_is_excluded_source(dest, folder, receive_cid):
+                    # 排除目录的子文件夹（冗余/Season 1(1)）和排除目录本身一样：
+                    # 核验后记入 excluded，不要让这一子集把已入库的其他集整季空等。
+                    excluded_hit = self._excluded_dest_hit(dest, file_ids, receive_cid, file_hits)
+                    if excluded_hit:
+                        excluded_hits.append(excluded_hit)
+                        continue
                     return INCOMPLETE, [], None
                 if receive_cid and str(folder.get("parent_id") or "").strip() == receive_cid:
                     return INCOMPLETE, [], None
@@ -3579,12 +3482,16 @@ class BridgeSelfShareTaskWorkflow:
         file_id = str(folder.get("file_id") or "").strip()
         if not file_id:
             return None
+        folder_name = str((folder or {}).get("file_name") or "").strip()
         if multi_target or self._is_multi_target_task(task):
             expected = str((recognition or {}).get("tmdb_id") or "").strip()
-            folder_name = str((folder or {}).get("file_name") or "").strip()
             expected = expected or extract_tmdb_id_from_name(folder_name) or extract_tmdb_id_from_name(share_name)
         else:
             expected = expected_task_tmdb_id(recognition, row) or task_tmdb_identity(task)
+        if not expected:
+            # 分享本身没带 TMDB 时，整理落点的目录名就是 CMS 给出的身份。
+            # 同一部剧的旧任务占用该目录不应再挡新集（任务 655 / 637）。
+            expected = extract_tmdb_id_from_name(folder_name) or extract_tmdb_id_from_name(share_name)
         owners = self.task_store.list_tasks_by_own_share_file_id(file_id, exclude_task_id=task.id)
         if not expected:
             return owners[0] if owners else None
@@ -3599,6 +3506,8 @@ class BridgeSelfShareTaskWorkflow:
             return ""
         try:
             items = self.p115.list_files(file_id, limit=20)
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to list received folder children for recognition", exc_info=True)
             return ""
@@ -3636,7 +3545,9 @@ class BridgeSelfShareTaskWorkflow:
         if not file_id or not hasattr(self.p115, "list_files"):
             return []
         try:
-            items = self.p115.list_files(file_id, limit=500)
+            items = self._p115_list_files(file_id)
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to list folder children", exc_info=True)
             return []
@@ -3653,6 +3564,8 @@ class BridgeSelfShareTaskWorkflow:
         if hasattr(self.p115, "list_files"):
             try:
                 children = self._p115_list_files(file_id)
+            except P115RiskControlError:
+                raise
             except Exception:
                 LOG.debug("Failed to list organized folder children dest=%s", file_id, exc_info=True)
                 children = []
@@ -5242,14 +5155,14 @@ class BridgeSelfShareTaskWorkflow:
             str(row.get("cleanup_status") or "").lower() == "deleted"
             and cleanup_file_id
             and cleanup_file_id != dest_id
-            and self.cms_cloud_index
-            and self.cms_cloud_index.has_file_id(cleanup_file_id)
         ):
-            return StageResult.defer(
-                "等待 CMS 清理源目录同步完成",
-                min(self.self_share_config.auto_organize_retry_seconds or 30, 5),
-                {"submission_id": int(row["id"]), "cleanup_file_id": cleanup_file_id},
-            )
+            indexed = self.cms_cloud_index.has_file_id(cleanup_file_id) if self.cms_cloud_index is not None else None
+            if indexed is not False:
+                return StageResult.defer(
+                    "等待 CMS 清理源目录同步完成" if indexed else "等待 CMS 索引可读后核实源目录清理结果",
+                    min(self.self_share_config.auto_organize_retry_seconds or 30, 5),
+                    {"submission_id": int(row["id"]), "cleanup_file_id": cleanup_file_id},
+                )
         return StageResult.complete(
             "CMS 源目录清理状态已稳定",
             {"submission_id": int(row["id"]), "cleanup_file_id": cleanup_file_id, "cms_delete_settled": True},
@@ -6368,6 +6281,8 @@ class BridgeSelfShareTaskWorkflow:
             return False
         try:
             refreshed = self._intake_identity_from_roots(roots)
+        except P115RiskControlError:
+            raise
         except Exception:
             LOG.debug("Failed to refresh empty intake identity task_id=%s", getattr(task, "id", ""), exc_info=True)
             return False

@@ -50,9 +50,9 @@ class RunPiTests(unittest.TestCase):
             recorded["kwargs"] = kwargs
             return _completed_process(stdout=_pi_stdout_events())
 
-        with patch.object(assistant, "resolve_pi_binary", return_value="/usr/local/bin/pi"), patch.object(
-            assistant.subprocess, "run", side_effect=fake_run
-        ):
+        with patch.dict(os.environ, {"PI_ASSISTANT_TOOLS": "1", "PI_ASSISTANT_AUTO_REPAIR": "0"}), patch.object(
+            assistant, "resolve_pi_binary", return_value="/usr/local/bin/pi"
+        ), patch.object(assistant.subprocess, "run", side_effect=fake_run):
             result = assistant.run_pi(
                 "为什么任务失败？",
                 session_id="11111111-2222-3333-4444-555555555555",
@@ -663,6 +663,33 @@ class TelegramAssistantTests(unittest.TestCase):
                     bridge.run_assistant_diagnosis_sweep(store, telegram, "42", config, self_share_config)
                 self.assertEqual(calls["count"], 2)
                 self.assertEqual(store.find_task(task.id).metadata[assistant.DIAGNOSIS_META_KEY]["reply"], "自动诊断 2")
+
+    def test_sweep_honors_tool_and_auto_repair_switches_when_launching_pi(self):
+        read_tools = {"task_detail", "query_tasks", "task_events", "system_stats", "strm_holes"}
+        action_tools = {"task_action", "library_action"}
+        for tools, repair, expected in (("0", "1", set()), ("1", "0", read_tools), ("1", "1", read_tools | action_tools)):
+            with self.subTest(tools=tools, repair=repair), tempfile.TemporaryDirectory() as tmp:
+                store = TaskStore(Path(tmp) / "tasks.db")
+                task = _needs_action_task(store)
+                env = {"PI_ASSISTANT_TOOLS": tools, "PI_ASSISTANT_AUTO_REPAIR": repair,
+                       "PI_ASSISTANT_SESSION_DIR": str(Path(tmp) / "sessions")}
+                with patch.dict(os.environ, env), patch.object(assistant, "resolve_pi_binary", return_value="pi"), patch.object(
+                    assistant.subprocess, "run", return_value=_completed_process(stdout=_pi_stdout_events("诊断完成"))
+                ) as launch:
+                    diagnosed = bridge.run_assistant_diagnosis_sweep(store, _FakeTelegram(), "42", *_guards_config())
+                self.assertEqual(diagnosed, 1)
+                launch.assert_called_once()
+                argv = launch.call_args.args[0]
+                if expected:
+                    self.assertEqual(set(argv[argv.index("--tools") + 1].split(",")), expected)
+                    self.assertIn("-e", argv)
+                else:
+                    self.assertIn("--no-tools", argv)
+                    self.assertNotIn("-e", argv)
+                self.assertEqual(launch.call_args.kwargs["env"]["CMS_TOOLS_AUTOMATION"], "1")
+                if repair == "0":
+                    self.assertEqual(store.find_task(task.id).metadata[assistant.DIAGNOSIS_META_KEY]["reply"], "诊断完成")
+                    self.assertIsNone(store.claim_next_command("inspector"))
 
     def test_diagnosis_sweep_error_backs_off(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1297,8 +1324,18 @@ class MemoryTests(unittest.TestCase):
         with patch.object(assistant, "resolve_pi_binary", return_value="pi"), patch.object(
             assistant.subprocess, "Popen", return_value=fake_proc
         ):
-            with self.assertRaises(assistant.AssistantError):
+            with self.assertRaisesRegex(assistant.AssistantError, "boom"):
                 assistant.run_pi_stream("问题", session_id="a" * 32, session_dir=Path("/tmp/assistant-test"))
+
+    def test_stream_drains_large_stderr_and_returns_reply(self):
+        output = _pi_stdout_events("完成")
+        script = "import sys; sys.stderr.write('x' * 250000); sys.stderr.flush(); print(sys.argv[1])"
+        argv = [sys.executable, "-c", script, output]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            assistant, "_build_pi_argv", return_value=(argv, os.environ.copy())
+        ):
+            response = assistant.run_pi_stream("检查", session_id=None, binary=sys.executable, session_dir=Path(tmp), timeout=3)
+        self.assertEqual(response["reply"], "完成")
 
     def test_run_pi_stream_timeout_kills_hung_child(self):
         with tempfile.TemporaryDirectory() as tmp:

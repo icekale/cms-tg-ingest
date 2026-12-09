@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
+import errno
 import socket
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import AbstractContextManager
 from pathlib import Path
 from dataclasses import replace
 from typing import Callable, Protocol
@@ -16,7 +17,7 @@ from typing import Callable, Protocol
 from .clients.p115 import P115RiskControlError
 from .models import StageOutcome, StageResult, TaskSnapshot, TaskStage, TaskStatus, next_stage_after_success
 from .strm_mode import effective_task_strm_mode
-from .task_store import AUTOMATIC_COMMAND_ACTORS, TaskStore, automatic_schedule_floor
+from .task_store import AUTOMATIC_COMMAND_ACTORS, RunnerLeaseLost, TaskStore, automatic_schedule_floor
 
 LOG = logging.getLogger(__name__)
 
@@ -209,10 +210,12 @@ class TaskRunner:
         self.claim_stale_after_seconds = max(30, int(claim_stale_after_seconds))
         self.now = now or time.time
         self._stop = threading.Event()
+        self._worker_done = threading.Event()
         self._thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
         self._active_claim_lock = threading.Lock()
         self._active_claim: TaskSnapshot | None = None
+        self._active_command: tuple[int, str] | None = None
         self._active_claim_renewal_failed = False
         self._claim_release_pending = False
         self._p115_risk_cooldown_until = self._load_p115_risk_cooldown()
@@ -235,7 +238,8 @@ class TaskRunner:
 
     def _safe_runtime_state(self, key: str, value: str, *, updated_at: float | None = None) -> bool:
         try:
-            self.store.set_runtime_state(key, value, updated_at=updated_at)
+            with self._runner_session():
+                self.store.set_runtime_state(key, value, updated_at=updated_at)
             return True
         except Exception:
             LOG.debug("Failed to update TaskRunner runtime state key=%s", key, exc_info=True)
@@ -280,24 +284,46 @@ class TaskRunner:
         except Exception:
             LOG.debug("Failed to record TaskRunner activity state", exc_info=True)
 
+    def _runner_session(self) -> AbstractContextManager:
+        return self.store.runner_session(self.worker_id, self._runner_lease_token, self.now)
+
+    def _lost_runner_lease(self, task: TaskSnapshot | None = None) -> None:
+        self._stop.set()
+        if task is None:
+            with self._active_claim_lock:
+                task = self._active_claim
+        if task is not None:
+            # Only quarantine this exact task claim. A new owner's claim is never touched.
+            self.store.flag_claim_lost(task.id, self.worker_id, task.claim_token, now=self.now())
+        LOG.warning("Runner lease lost; stopping worker_id=%s", self.worker_id)
+
     def _run_heartbeat(self) -> None:
-        while not self._stop.is_set():
-            if self._thread is None or not self._thread.is_alive():
-                self._safe_runtime_state("task_runner", "error")
-                return
-            self._record_heartbeat()
-            self._record_activity()
+        # Keep renewing during a graceful stop until an in-flight operation has drained.
+        while not self._worker_done.is_set():
             try:
-                self._renew_active_claim()
-                if self._runner_lease_token:
-                    self.store.renew_runner_lease(self.worker_id, self._runner_lease_token)
+                if self._runner_lease_token and not self.store.renew_runner_lease(
+                    self.worker_id, self._runner_lease_token, now=self.now()
+                ):
+                    if not self._worker_done.is_set():
+                        self._lost_runner_lease()
+                    return
+                with self._runner_session():
+                    self._renew_active_claim()
+                    self._record_heartbeat()
+                    self._record_activity()
+            except RunnerLeaseLost:
+                self._lost_runner_lease()
+                return
             except Exception:
                 LOG.warning("Failed to renew active task claim; will retry", exc_info=True)
-            self._stop.wait(_HEARTBEAT_INTERVAL_SECONDS)
+            self._worker_done.wait(_HEARTBEAT_INTERVAL_SECONDS)
 
     def _renew_active_claim(self) -> None:
         with self._active_claim_lock:
             task = self._active_claim
+            command = self._active_command
+        if command is not None:
+            self.store.renew_command_claim(command[0], command[1], self.worker_id, now=self.now())
         if task is None:
             return
         renewed = self.store.renew_claim(
@@ -320,17 +346,8 @@ class TaskRunner:
             task.current_stage.value,
             self.worker_id,
         )
-        # Renewal is dying: the stage may already have external side effects, so
-        # flag the task for human review instead of letting it be re-claimed and
-        # re-run (which would replay 115/CMS operations). flag_claim_lost is a
-        # no-op when another worker now owns the claim.
         try:
-            flagged = self.store.flag_claim_lost(
-                task.id,
-                self.worker_id,
-                task.claim_token,
-                now=self.now(),
-            )
+            flagged = self.store.flag_claim_lost(task.id, self.worker_id, task.claim_token, now=self.now())
         except Exception:
             LOG.debug("Failed to flag lost claim task_id=%s", task.id, exc_info=True)
             flagged = None
@@ -353,12 +370,29 @@ class TaskRunner:
                 self._active_claim_renewal_failed = False
 
     def run_once(self) -> bool:
+        if self._stop.is_set():
+            return False
+        try:
+            with self._runner_session():
+                return self._run_once()
+        except RunnerLeaseLost as exc:
+            # The expired session has unwound. Only this exact task claim may be quarantined.
+            self._lost_runner_lease(exc.task)
+            return False
+
+    def _run_once(self) -> bool:
         self._last_claim_attempt_at = self.now()
         claim_command = getattr(self.store, "claim_next_command", None)
         if callable(claim_command):
             command = claim_command(self.worker_id, now=self.now())
             if isinstance(command, dict):
-                return self._run_command(command)
+                with self._active_claim_lock:
+                    self._active_command = (int(command["id"]), str(command["claim_token"]))
+                try:
+                    return self._run_command(command)
+                finally:
+                    with self._active_claim_lock:
+                        self._active_command = None
         if self._claim_release_pending:
             self.store.clear_worker_claims(self.worker_id, now=self.now())
             self._claim_release_pending = False
@@ -371,6 +405,9 @@ class TaskRunner:
             return False
         try:
             return self._run_claimed_task(task)
+        except RunnerLeaseLost as exc:
+            exc.task = task
+            raise
         except Exception:
             self._release_claims_after_runner_failure()
             raise
@@ -403,6 +440,8 @@ class TaskRunner:
             bind_claim(task)
         try:
             result = self.workflow.run_stage(task)
+        except RunnerLeaseLost:
+            raise
         except P115RiskControlError as exc:
             retry_after_seconds = max(0.0, float(getattr(exc, "retry_after_seconds", 0) or 0))
             self._p115_risk_cooldown_until = self.now() + max(self.risk_cooldown_seconds, retry_after_seconds)
@@ -487,7 +526,7 @@ class TaskRunner:
             return True
         try:
             self._apply_result(task, result, p115_before=p115_before, p115_after=_p115_request_count(self.p115_client))
-        except sqlite3.OperationalError:
+        except (sqlite3.OperationalError, RunnerLeaseLost):
             raise
         except Exception as exc:
             LOG.exception("Task stage failed task_id=%s stage=%s", task.id, task.current_stage.value)
@@ -837,34 +876,43 @@ class TaskRunner:
             clear_claim=True,
         )
 
-    def _invalidate_share(self, task_id: int) -> None:
-        facts = self.store.workflow_facts(int(task_id)) if hasattr(self.store, "workflow_facts") else {}
-        dest_text = str((facts or {}).get("dest_path") or "").strip()
-        move_config = getattr(self.workflow, "move_config", None)
-        message = "115 自有分享已失效"
-        if dest_text and move_config is not None:
-            from .config import is_relative_to, safe_resolve
-            from .media.strm import validate_self_share_strm_destination
+    def _invalidate_share(self, facts: dict) -> int:
+        from .media.strm import remove_invalid_share_strms
 
-            dest = safe_resolve(Path(dest_text))
-            library_roots = [safe_resolve(Path(path)) for path in (move_config.library_roots or {}).values()]
-            if dest.is_dir() and any(is_relative_to(dest, root) for root in library_roots):
-                issue = validate_self_share_strm_destination(dest, facts)
-                if not issue:
-                    shutil.rmtree(dest, ignore_errors=True)
-        mark = getattr(self.store, "mark_invalid_share_cleaned", None)
-        if callable(mark):
-            mark(int(task_id), message)
-        self.store.record_event(
-            int(task_id),
-            TaskStage.NEEDS_ACTION,
-            TaskStatus.NEEDS_ACTION,
-            message,
-            error_type="invalid_share",
-            error_summary=message,
-            clear_claim=True,
-            next_run_at=-1,
-        )
+        path = Path(str(facts.get("dest_path") or ""))
+        config = getattr(self.workflow, "move_config", None)
+        roots = [Path(p).expanduser().absolute() for p in (getattr(config, "library_roots", {}) or {}).values()]
+        resolved = path.resolve()
+        if not path.is_absolute() or ".." in path.parts or resolved in {p.resolve() for p in roots}:
+            raise ValueError("无有效媒体库子目录，未删除 STRM")
+        for root in roots:
+            if not resolved.is_relative_to(root.resolve()):
+                continue
+            # Accept the spelling of the configured root or its canonical path;
+            # never follow a symlink in the untrusted components below it.
+            base = next((p for p in (root, root.resolve()) if path.is_relative_to(p)), None)
+            if base is None:
+                continue
+            current = path
+            while current != base:
+                if current.is_symlink():
+                    raise ValueError("媒体目录包含符号链接，未删除 STRM")
+                current = current.parent
+            removed = remove_invalid_share_strms(path, facts)
+            if removed:
+                try:
+                    path.rmdir()  # Only an empty strict child; keep unrelated contents.
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                        raise
+            return removed
+        raise ValueError("目标不在配置的媒体库子目录内，未删除 STRM")
+
+    @staticmethod
+    def _matches_observation(facts: dict, payload: dict) -> bool:
+        return bool(facts.get("own_share_code") and facts.get("own_share_receive_code")) and all(
+            facts.get(key) == payload.get(key) for key in ("own_share_code", "own_share_receive_code")
+        ) and payload.get("observed_state") == "unavailable"
 
     def _command_run_at(self, command: dict, current: TaskSnapshot | None) -> float:
         """命令落地后任务的 next_run_at。自动路径（巡检/自动修复）不得把已有排期提前。
@@ -879,136 +927,171 @@ class TaskRunner:
     def _run_command(self, command: dict) -> bool:
         command_id = int(command["id"])
         token = str(command.get("claim_token") or "")
-        task_id = int(command.get("task_id") or 0)
-        command_type = str(command.get("command_type") or "")
+        def transaction():
+            return self.store.command_transaction(command_id, token, self.worker_id, now=self.now())
+
+        def complete(result: dict) -> None:
+            if not self.store.complete_command(command_id, token, result=result, now=self.now()):
+                raise RuntimeError("command claim expired before commit")
+
         try:
-            current = self.store.find_task(task_id)
-            if command_type != "terminate" and current is not None and str(current.claimed_by or "").strip():
-                self.store.complete_command(command_id, token, result={"applied": False, "reason": "claimed"})
-                return True
-            run_at = self._command_run_at(command, current)
-            payload = {}
-            raw_payload = command.get("payload_json") or command.get("payload") or {}
-            if isinstance(raw_payload, str):
-                try:
-                    payload = json.loads(raw_payload)
-                except json.JSONDecodeError:
-                    payload = {}
-            elif isinstance(raw_payload, dict):
-                payload = raw_payload
-            extra_patch = None
-            extra_delete: tuple[str, ...] = ()
-            if command_type == "retry":
+            with transaction() as claimed:
+                if claimed is None:
+                    return False
+                task_id = int(claimed["task_id"])
+                current = self.store.find_task(task_id)
+                if current is None or current.archived_at or (current.claimed_by and claimed["command_type"] != "terminate"):
+                    complete({"applied": False, "reason": "task_unavailable"})
+                    return True
+                if claimed["command_type"] != "invalidate_share":
+                    self._apply_database_command(claimed, current)
+                    complete({"applied": True})
+                    return True
+                facts = self.store.workflow_facts(task_id)
+                payload = json.loads(claimed["payload_json"])
+                if not self._matches_observation(facts, payload):
+                    complete({"applied": False, "reason": "obsolete_observation"})
+                    return True
+                if not self.store.start_command_effect(command_id, token):
+                    return False
+            # The effect marker is durable. If the process dies here, a new runner
+            # records an uncertain outcome rather than repeating filesystem work.
+            removed = self._invalidate_share(facts)
+            with transaction() as claimed:
+                if claimed is None:
+                    return False
+                latest = self.store.workflow_facts(task_id)
+                if not self._matches_observation(latest, payload) or latest.get("dest_path") != facts.get("dest_path"):
+                    complete({"applied": False, "reason": "obsolete_observation", "removed": removed})
+                    return True
+                message = "115 自有分享已失效"
+                if removed:
+                    self.store.mark_invalid_share_cleaned(task_id, message)
+                self.store.record_event(task_id, TaskStage.NEEDS_ACTION, TaskStatus.NEEDS_ACTION, message,
+                                        error_type="invalid_share", error_summary=message, clear_claim=True, next_run_at=-1)
+                complete({"applied": True, "removed": removed})
+        except (RunnerLeaseLost, sqlite3.OperationalError):
+            raise
+        except Exception as exc:
+            self.store.fail_command(command_id, token, str(exc), now=self.now())
+        return True
+
+    def _apply_database_command(self, command: dict, current: TaskSnapshot) -> None:
+        task_id = int(command["task_id"])
+        command_type = str(command["command_type"])
+        run_at = self._command_run_at(command, current)
+        payload = {}
+        raw_payload = command.get("payload_json") or command.get("payload") or {}
+        if isinstance(raw_payload, str):
+            try:
+                payload = json.loads(raw_payload)
+            except json.JSONDecodeError:
+                payload = {}
+        elif isinstance(raw_payload, dict):
+            payload = raw_payload
+        extra_patch = None
+        extra_delete: tuple[str, ...] = ()
+        if command_type == "retry":
+            stage_name = str(payload.get("target_stage") or "")
+            stage = TaskStage(stage_name) if stage_name else None
+            self.store.enqueue_task(
+                task_id,
+                stage,
+                message=str(payload.get("message") or "等待执行"),
+                next_run_at=run_at,
+                metadata_patch=extra_patch,
+                metadata_delete_keys=extra_delete,
+            )
+        elif command_type == "reprocess":
+            self.store.reprocess_task(task_id, message=str(payload.get("message") or "从头重跑已入队"), next_run_at=run_at)
+        elif command_type == "terminate":
+            self.store.request_task_termination(task_id, str(command.get("actor") or "command"))
+        elif command_type in {"emby_check", "restore", "resume_organizing"}:
+            stage_name = str(payload.get("target_stage") or "")
+            stage = {
+                "emby_check": TaskStage.EMBY_CONFIRMED,
+                "restore": TaskStage.EMBY_CONFIRMED,
+                "resume_organizing": TaskStage.ORGANIZING,
+            }[command_type]
+            if stage_name:
+                stage = TaskStage(stage_name)
+            if command_type == "restore" and current is not None:
+                extra_patch = {
+                    "retry_from_stage": current.current_stage.value,
+                    "retry_stage": stage.value,
+                }
+            self.store.enqueue_task(
+                task_id,
+                stage,
+                message=str(payload.get("message") or "等待执行"),
+                next_run_at=run_at,
+                metadata_patch=extra_patch,
+                metadata_delete_keys=extra_delete,
+            )
+        elif command_type == "repair_move":
+            self.store.enqueue_task(task_id, TaskStage.STRM_READY, next_run_at=run_at)
+        elif command_type == "quality_repair":
+            action = str(payload.get("action") or "")
+            message = str(payload.get("message") or "自动巡检已排队")
+            if action == "reprocess":
+                self.store.reprocess_task(
+                    task_id,
+                    message=message,
+                    next_run_at=run_at,
+                    metadata_patch={"quality_repair_queued": True},
+                )
+            elif action == "requeue":
                 stage_name = str(payload.get("target_stage") or "")
                 stage = TaskStage(stage_name) if stage_name else None
+                attempts = 0
+                if current is not None:
+                    try:
+                        attempts = int(current.metadata.get("quality_auto_recheck_count") or 0)
+                    except (TypeError, ValueError):
+                        attempts = 0
+                now = self.now()
                 self.store.enqueue_task(
                     task_id,
                     stage,
-                    message=str(payload.get("message") or "等待执行"),
+                    message=message,
                     next_run_at=run_at,
-                    metadata_patch=extra_patch,
-                    metadata_delete_keys=extra_delete,
+                    metadata_patch={
+                        "quality_auto_recheck_count": attempts + 1,
+                        "quality_auto_recheck_last_at": now,
+                        "quality_auto_recheck_next_at": now + 6 * 60 * 60,
+                        "quality_auto_recheck_target_stage": stage.value if stage else "",
+                        "quality_repair_action": "requeue",
+                        "quality_rule_id": str(payload.get("rule_id") or "auto_recheck"),
+                    },
                 )
-            elif command_type == "reprocess":
-                self.store.reprocess_task(task_id, message=str(payload.get("message") or "从头重跑已入队"), next_run_at=run_at)
-            elif command_type == "terminate":
-                self.store.request_task_termination(task_id, str(command.get("actor") or "command"))
-            elif command_type in {"emby_check", "restore", "resume_organizing"}:
-                stage_name = str(payload.get("target_stage") or "")
-                stage = {
-                    "emby_check": TaskStage.EMBY_CONFIRMED,
-                    "restore": TaskStage.EMBY_CONFIRMED,
-                    "resume_organizing": TaskStage.ORGANIZING,
-                }[command_type]
-                if stage_name:
-                    stage = TaskStage(stage_name)
-                if command_type == "restore" and current is not None:
-                    extra_patch = {
-                        "retry_from_stage": current.current_stage.value,
-                        "retry_stage": stage.value,
-                    }
+            elif action == "restore":
+                from_stage = current.current_stage.value if current is not None else TaskStage.CLEANED.value
                 self.store.enqueue_task(
                     task_id,
-                    stage,
-                    message=str(payload.get("message") or "等待执行"),
+                    TaskStage.MOVED,
+                    message=message,
                     next_run_at=run_at,
-                    metadata_patch=extra_patch,
-                    metadata_delete_keys=extra_delete,
+                    metadata_patch={
+                        "retry_from_stage": from_stage,
+                        "retry_stage": TaskStage.MOVED.value,
+                        "quality_repair_queued": True,
+                        "quality_repair_action": "restore",
+                    },
                 )
-            elif command_type == "repair_move":
-                self.store.enqueue_task(task_id, TaskStage.STRM_READY, next_run_at=run_at)
-            elif command_type == "invalidate_share":
-                self._invalidate_share(task_id)
-            elif command_type == "quality_repair":
-                action = str(payload.get("action") or "")
-                message = str(payload.get("message") or "自动巡检已排队")
-                if action == "reprocess":
-                    self.store.reprocess_task(
-                        task_id,
-                        message=message,
-                        next_run_at=run_at,
-                        metadata_patch={"quality_repair_queued": True},
-                    )
-                elif action == "requeue":
-                    stage_name = str(payload.get("target_stage") or "")
-                    stage = TaskStage(stage_name) if stage_name else None
-                    attempts = 0
-                    if current is not None:
-                        try:
-                            attempts = int(current.metadata.get("quality_auto_recheck_count") or 0)
-                        except (TypeError, ValueError):
-                            attempts = 0
-                    now = self.now()
-                    self.store.enqueue_task(
-                        task_id,
-                        stage,
-                        message=message,
-                        next_run_at=run_at,
-                        metadata_patch={
-                            "quality_auto_recheck_count": attempts + 1,
-                            "quality_auto_recheck_last_at": now,
-                            "quality_auto_recheck_next_at": now + 6 * 60 * 60,
-                            "quality_auto_recheck_target_stage": stage.value if stage else "",
-                            "quality_repair_action": "requeue",
-                            "quality_rule_id": str(payload.get("rule_id") or "auto_recheck"),
-                        },
-                    )
-                elif action == "restore":
-                    from_stage = current.current_stage.value if current is not None else TaskStage.CLEANED.value
-                    self.store.enqueue_task(
-                        task_id,
-                        TaskStage.MOVED,
-                        message=message,
-                        next_run_at=run_at,
-                        metadata_patch={
-                            "retry_from_stage": from_stage,
-                            "retry_stage": TaskStage.MOVED.value,
-                            "quality_repair_queued": True,
-                            "quality_repair_action": "restore",
-                        },
-                    )
-            else:
-                self.store.fail_command(command_id, token, "unsupported command")
-                return True
-            self.store.complete_command(command_id, token, result={"applied": True})
-        except Exception as exc:
-            fail = getattr(self.store, "fail_command", None)
-            if callable(fail):
-                fail(command_id, token, str(exc))
-            else:
-                raise
-        return True
+        else:
+            raise ValueError("unsupported command")
 
     def start(self) -> threading.Thread:
         if self._thread and self._thread.is_alive():
             return self._thread
         acquire = getattr(self.store, "acquire_runner_lease", None)
         if callable(acquire):
-            token = acquire(self.worker_id)
+            token = acquire(self.worker_id, now=self.now())
             if not token:
                 raise RuntimeError("another TaskRunner already holds the runner lease")
             self._runner_lease_token = str(token)
         self._stop.clear()
+        self._worker_done.clear()
         self._last_heartbeat_at = 0.0
         self._thread = threading.Thread(target=self.run_forever, daemon=True)
         self._thread.start()
@@ -1018,17 +1101,21 @@ class TaskRunner:
 
     def stop(self, join_timeout: float = 5) -> None:
         self._stop.set()
-        if self._runner_lease_token:
-            release = getattr(self.store, "release_runner_lease", None)
-            if callable(release):
-                release(self.worker_id, self._runner_lease_token)
-            self._runner_lease_token = ""
         deadline = time.monotonic() + max(0.0, float(join_timeout))
         for thread in (self._thread, self._heartbeat_thread):
             if thread and thread is not threading.current_thread():
                 thread.join(max(0.0, deadline - time.monotonic()))
 
     def run_forever(self) -> None:
+        try:
+            self._run_loop()
+        finally:
+            self._worker_done.set()
+            token = self._runner_lease_token
+            if token:
+                self.store.release_runner_lease(self.worker_id, token)
+
+    def _run_loop(self) -> None:
         failure_count = 0
         while not self._stop.is_set():
             try:
