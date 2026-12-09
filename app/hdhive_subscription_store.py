@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -249,6 +251,12 @@ class HdhiveSubscriptionStore:
                 );
                 """
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS hdhive_wash_confirmations (
+                    scope TEXT PRIMARY KEY, token_hash TEXT NOT NULL, quoted_points INTEGER NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
             self._ensure_columns(
                 connection,
                 "hdhive_subscriptions",
@@ -272,6 +280,23 @@ class HdhiveSubscriptionStore:
                     "unlock_requested_at": "REAL",
                     "enqueue_started_at": "REAL",
                 },
+            )
+            # Old versions could stop scheduling a subscription after intake returned no task.
+            connection.execute(
+                """UPDATE hdhive_subscriptions SET status='active' WHERE status='completed'
+                   AND id IN (SELECT subscription_id FROM hdhive_subscription_items
+                              WHERE (status='enqueued' AND COALESCE(task_id,0)<=0 AND TRIM(unlocked_url)<>'')
+                                 OR (status='unlocked' AND unlock_state='enqueuing'
+                                     AND COALESCE(enqueue_started_at,0)<=? AND TRIM(unlocked_url)<>''))""",
+                (time.time() - 300,),
+            )
+            connection.execute(
+                """UPDATE hdhive_subscription_items SET status='unlocked', unlock_state='unlocked',
+                       enqueue_started_at=NULL,
+                       last_error=CASE WHEN last_error='' THEN '入队过程被中断，将用已保存分享重试' ELSE last_error END,
+                       updated_at=? WHERE status='unlocked' AND unlock_state='enqueuing'
+                       AND COALESCE(enqueue_started_at,0)<=? AND TRIM(unlocked_url)<>''""",
+                (time.time(), time.time() - 300),
             )
 
     @staticmethod
@@ -574,20 +599,69 @@ class HdhiveSubscriptionStore:
             ).fetchone()
         return self._row_or_none(row, HdhiveSubscriptionItem.from_row)
 
+    def list_items_by_subscription_ids(
+        self, subscription_ids: list[int] | tuple[int, ...] | set[int]
+    ) -> dict[int, list[HdhiveSubscriptionItem]]:
+        ids = list(dict.fromkeys(int(value) for value in subscription_ids if int(value) > 0))
+        grouped = {subscription_id: [] for subscription_id in ids}
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            with self._lock, self._connection() as connection:
+                rows = connection.execute(
+                    f"SELECT * FROM hdhive_subscription_items WHERE subscription_id IN ({placeholders}) "
+                    "ORDER BY subscription_id, episode_key, resolution_score DESC, id",
+                    batch,
+                ).fetchall()
+            for row in rows:
+                grouped[int(row["subscription_id"])].append(HdhiveSubscriptionItem.from_row(row))
+        return grouped
+
+    def wash_confirmation(self, scope: tuple[str, ...], points: int | None, token: str) -> str | None:
+        """Consume a matching quote (None), or return a fresh token ('' if price unknown)."""
+        key = json.dumps(scope, separators=(",", ":"))
+        with self._lock, self._connection() as connection:
+            now = time.time()
+            connection.execute("DELETE FROM hdhive_wash_confirmations WHERE expires_at <= ?", (now,))
+            if points is None:
+                connection.execute("DELETE FROM hdhive_wash_confirmations WHERE scope = ?", (key,))
+                return ""
+            if token and connection.execute(
+                "DELETE FROM hdhive_wash_confirmations WHERE scope = ? AND token_hash = ? AND quoted_points = ?",
+                (key, hashlib.sha256(token.encode()).hexdigest(), points),
+            ).rowcount == 1:
+                return None
+            new_token = secrets.token_urlsafe(32)
+            connection.execute(
+                "INSERT OR REPLACE INTO hdhive_wash_confirmations (scope, token_hash, quoted_points, expires_at) "
+                "VALUES (?, ?, ?, ?)", (key, hashlib.sha256(new_token.encode()).hexdigest(), points, now + 300),
+            )
+            return new_token
+
     def mark_item_pending(self, item_id: int, error: str = "") -> HdhiveSubscriptionItem:
         return self._update_item(item_id, status="pending_confirmation", last_error=error)
 
     def reset_orphan_enqueued(self, item_id: int) -> HdhiveSubscriptionItem | None:
+        """Reopen an enqueued row whose intake never produced a task id.
+
+        Keep a persisted unlock URL as ``unlocked`` so recovery retries intake
+        without calling HDHive unlock again. Rows without a URL still return to
+        discovery and may legitimately unlock on the next check.
+        """
         with self._lock, self._connection() as connection:
+            now = time.time()
             connection.execute(
                 """
                 UPDATE hdhive_subscription_items
-                SET status = 'discovered', last_error = '', skip_reason = '', updated_at = ?
+                SET status = CASE WHEN TRIM(unlocked_url) <> '' THEN 'unlocked' ELSE 'discovered' END,
+                    unlock_state = CASE WHEN TRIM(unlocked_url) <> '' THEN 'unlocked' ELSE '' END,
+                    task_id = NULL,
+                    enqueue_started_at = NULL,
+                    last_error = '', skip_reason = '', updated_at = ?
                 WHERE id = ? AND status = 'enqueued'
-                  AND (task_id IS NULL OR task_id = 0)
-                  AND unlocked_url = ''
+                  AND COALESCE(task_id, 0) <= 0
                 """,
-                (time.time(), int(item_id)),
+                (now, int(item_id)),
             )
             row = connection.execute(
                 "SELECT * FROM hdhive_subscription_items WHERE id = ?",
@@ -629,19 +703,47 @@ class HdhiveSubscriptionStore:
         item_id: int,
         task_id: int | None = None,
         *,
+        enqueue_started_at: float | None = None,
         unlock_points_spent: int | None = None,
         unlock_points_source: str = "",
         unlocked_at: float | None = None,
-    ) -> HdhiveSubscriptionItem:
-        return self._update_item(
-            item_id,
-            status="enqueued",
-            task_id=task_id,
-            last_error="",
-            unlock_points_spent=unlock_points_spent,
-            unlock_points_source=unlock_points_source,
-            unlocked_at=unlocked_at,
-        )
+    ) -> HdhiveSubscriptionItem | None:
+        if type(task_id) is not int or task_id <= 0:
+            return None
+        if enqueue_started_at is None:  # Preserve direct calls used to join a terminal episode sibling.
+            with self._lock, self._connection() as db:
+                cursor = db.execute(
+                    """UPDATE hdhive_subscription_items SET status='enqueued', task_id=?, unlock_state='enqueued',
+                           enqueue_started_at=NULL, last_error='', skip_reason='',
+                           unlock_points_spent=COALESCE(?,unlock_points_spent),
+                           unlock_points_source=CASE WHEN ?<>'' THEN ? ELSE unlock_points_source END,
+                           unlocked_at=COALESCE(?,unlocked_at), updated_at=?
+                       WHERE id=? AND ((status='unlocked' AND unlock_state<>'enqueuing') OR
+                           (TRIM(unlocked_url)='' AND status IN ('discovered','failed','pending_confirmation')))""",
+                    (task_id, unlock_points_spent, unlock_points_source, unlock_points_source, unlocked_at,
+                     time.time(), item_id),
+                )
+                if cursor.rowcount != 1:
+                    return None
+                return HdhiveSubscriptionItem.from_row(db.execute(
+                    "SELECT * FROM hdhive_subscription_items WHERE id=?", (item_id,)
+                ).fetchone())
+        with self._lock, self._connection() as db:
+            cursor = db.execute(
+                """UPDATE hdhive_subscription_items SET status='enqueued', task_id=?, unlock_state='enqueued',
+                       enqueue_started_at=NULL, last_error='', skip_reason='',
+                       unlock_points_spent=COALESCE(?,unlock_points_spent),
+                       unlock_points_source=CASE WHEN ?<>'' THEN ? ELSE unlock_points_source END,
+                       unlocked_at=COALESCE(?,unlocked_at), updated_at=?
+                   WHERE id=? AND status='unlocked' AND unlock_state='enqueuing' AND enqueue_started_at=?""",
+                (task_id, unlock_points_spent, unlock_points_source, unlock_points_source, unlocked_at,
+                 time.time(), item_id, enqueue_started_at),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return HdhiveSubscriptionItem.from_row(db.execute(
+                "SELECT * FROM hdhive_subscription_items WHERE id=?", (item_id,)
+            ).fetchone())
 
     def mark_item_unlocked(
         self,
@@ -677,15 +779,44 @@ class HdhiveSubscriptionStore:
             raise KeyError(f"HDHive subscription item {item_id} does not exist")
         return HdhiveSubscriptionItem.from_row(row)
 
-    def mark_item_enqueue_started(self, item_id: int, now: float | None = None) -> HdhiveSubscriptionItem:
-        return self._update_unlocked_intake(
-            item_id,
-            enqueue_started_at=time.time() if now is None else float(now),
-            last_error="",
-        )
+    def mark_item_enqueue_started(self, item_id: int, now: float | None = None) -> HdhiveSubscriptionItem | None:
+        started = time.time() if now is None else now
+        with self._lock, self._connection() as db:
+            claimed = db.execute(
+                """UPDATE hdhive_subscription_items SET unlock_state='enqueuing', enqueue_started_at=?,
+                       last_error='', updated_at=? WHERE id=? AND status='unlocked' AND TRIM(unlocked_url)<>''
+                       AND (unlock_state<>'enqueuing' OR COALESCE(enqueue_started_at,0)<=?)""",
+                (started, started, item_id, started - 300),
+            )
+            if not claimed.rowcount:
+                return None
+            return HdhiveSubscriptionItem.from_row(db.execute(
+                "SELECT * FROM hdhive_subscription_items WHERE id=?", (item_id,)
+            ).fetchone())
 
-    def mark_item_intake_failed(self, item_id: int, error: str) -> HdhiveSubscriptionItem:
-        return self._update_unlocked_intake(item_id, last_error=_redact_persisted_error(error))
+    def mark_item_intake_failed(self, item_id: int, error: str, started: float) -> None:
+        with self._lock, self._connection() as db:
+            db.execute(
+                """UPDATE hdhive_subscription_items SET unlock_state='unlocked', last_error=?, updated_at=?
+                   WHERE id=? AND status='unlocked' AND unlock_state='enqueuing' AND enqueue_started_at=?""",
+                (_redact_persisted_error(error), time.time(), item_id, started),
+            )
+
+    def recover_stale_item_enqueue(self, item_id: int, *, now: float | None = None, stale_after_seconds: int = 300) -> HdhiveSubscriptionItem | None:
+        current = time.time() if now is None else float(now)
+        with self._lock, self._connection() as db:
+            cursor = db.execute(
+                """UPDATE hdhive_subscription_items SET unlock_state='unlocked', enqueue_started_at=NULL,
+                       last_error=CASE WHEN last_error='' THEN '入队过程被中断，将用已保存分享重试' ELSE last_error END,
+                       updated_at=? WHERE id=? AND status='unlocked' AND unlock_state='enqueuing'
+                       AND COALESCE(enqueue_started_at,0)<=? AND TRIM(unlocked_url)<>''""",
+                (current, item_id, current - max(1, int(stale_after_seconds))),
+            )
+            if cursor.rowcount != 1:
+                return None
+            return HdhiveSubscriptionItem.from_row(db.execute(
+                "SELECT * FROM hdhive_subscription_items WHERE id=?", (item_id,)
+            ).fetchone())
 
     def mark_item_unlock_unknown(self, item_id: int) -> HdhiveSubscriptionItem:
         with self._lock, self._connection() as connection:
@@ -697,30 +828,6 @@ class HdhiveSubscriptionStore:
                 WHERE id = ?
                 """,
                 ("解锁结果未知，禁止自动重复扣分", time.time(), int(item_id)),
-            )
-            row = connection.execute(
-                "SELECT * FROM hdhive_subscription_items WHERE id = ?",
-                (int(item_id),),
-            ).fetchone()
-        if row is None:
-            raise KeyError(f"HDHive subscription item {item_id} does not exist")
-        return HdhiveSubscriptionItem.from_row(row)
-
-    def _update_unlocked_intake(
-        self,
-        item_id: int,
-        *,
-        enqueue_started_at: float | None = None,
-        last_error: str,
-    ) -> HdhiveSubscriptionItem:
-        with self._lock, self._connection() as connection:
-            connection.execute(
-                """
-                UPDATE hdhive_subscription_items
-                SET last_error = ?, enqueue_started_at = COALESCE(?, enqueue_started_at), updated_at = ?
-                WHERE id = ? AND status = 'unlocked'
-                """,
-                (last_error, enqueue_started_at, time.time(), int(item_id)),
             )
             row = connection.execute(
                 "SELECT * FROM hdhive_subscription_items WHERE id = ?",
@@ -840,7 +947,7 @@ class HdhiveSubscriptionStore:
                     unlocked_url = '', enqueue_started_at = NULL,
                     last_error = '', skip_reason = '', updated_at = ?
                 WHERE id = ?
-                  AND status IN ('discovered', 'failed', 'pending_confirmation')
+                  AND status IN ('discovered', 'failed', 'pending_confirmation') AND TRIM(unlocked_url) = ''
                 """,
                 (current_time, current_time, int(item_id)),
             )
@@ -874,9 +981,10 @@ class HdhiveSubscriptionStore:
                         unlock_points_spent = COALESCE(?, unlock_points_spent),
                         unlock_points_source = CASE WHEN ? <> '' THEN ? ELSE unlock_points_source END,
                         unlocked_at = COALESCE(?, unlocked_at), updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND TRIM(unlocked_url) = '' AND status <> 'enqueued'
+                      AND (status <> 'unlocking' OR ? = 'failed')
                     """,
-                    (status, str(last_error or ""), skip_reason, unlock_points_spent, unlock_points_source, unlock_points_source, unlocked_at, time.time(), int(item_id)),
+                    (status, str(last_error or ""), skip_reason, unlock_points_spent, unlock_points_source, unlock_points_source, unlocked_at, time.time(), int(item_id), status),
                 )
             else:
                 connection.execute(

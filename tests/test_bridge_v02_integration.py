@@ -3177,6 +3177,32 @@ class BridgeTaskStoreHandleUpdateTests(unittest.TestCase):
             self.assertIsNone(prepared)
             self.assertIsNone(submission_store.find_by_key(bridge.ShareKey("new", "1212")))
 
+    def test_resume_organizing_callback_acknowledges_and_queues_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TaskStore(Path(tmp) / "tasks.db")
+            task = store.upsert_task("resume", "", "https://115cdn.com/s/resume")
+            store.record_event(
+                task.id, TaskStage.NEEDS_ACTION, TaskStatus.NEEDS_ACTION, "等待整理",
+                metadata_patch={"_defer_stage": "organizing", "intake_identity": {"root_ids": ["root"], "files": [{"id": "file"}]}},
+            )
+            operation = store.prepare_operation(task.id, "g0:u0:receive_share", "receive_share", {})
+            store.start_operation(task.id, operation.operation_key)
+            store.complete_operation(task.id, operation.operation_key, {"received": True})
+            telegram = FakeTelegram()
+            update = {"callback_query": {
+                "id": "resume-click", "from": {"id": 42}, "message": {"chat": {"id": 42}},
+                "data": f"task_resume_organizing:{task.id}",
+            }}
+
+            bridge.handle_update(update, FakeCmsSubmit(), telegram, "42", bridge.WorkflowRowAdapter(store), task_store=store)
+
+            self.assertEqual(telegram.answers, [("resume-click", "继续整理已入队", False)])
+            self.assertIn("继续整理已入队", telegram.messages[-1][1])
+            self.assertEqual(store.find_task(task.id).status, TaskStatus.NEEDS_ACTION)
+            drain_task_commands(store)
+            resumed = store.find_task(task.id)
+            self.assertEqual((resumed.current_stage, resumed.status), (TaskStage.ORGANIZING, TaskStatus.PENDING))
+
     def test_task_retry_callback_requeues_failed_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             submission_store = SubmissionStore(Path(tmp) / "submissions.db")

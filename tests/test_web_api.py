@@ -741,6 +741,13 @@ class WebApiTests(unittest.TestCase):
 
             self.assertIn("reprocess", item["available_actions"])
             self.assertNotIn("restore", item["available_actions"])
+            status, _, body = app.handle_request(
+                "POST", "/api/v1/quality/action/reprocess", {"Content-Type": "application/json"},
+                json.dumps({"task_id": task.id, "rule_id": item["rule_id"], "rule_version": item["rule_version"]}).encode(),
+            )
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["action"], "reprocess")
+            self.assertTrue(store.find_task(task.id).metadata["quality_repair_queued"])
 
     def test_quality_api_orphan_issue_is_view_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -849,6 +856,7 @@ class WebApiTests(unittest.TestCase):
             store = TaskStore(Path(tmp) / "tasks.db")
             quality, root = self._quality_service(tmp, store)
             quality.strm_cleanup_enabled = True
+            quality.share_inspector = Mock(return_value={"share_state": "6"})
             destination = root / "episode"
             destination.mkdir(parents=True)
             (destination / "dead.strm").write_text("https://cms/s/deadC_1212_x.mkv", encoding="utf-8")
@@ -929,16 +937,20 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(dry_status, 200)
             self.assertEqual(dry_payload["candidates"][0]["share_state"], "valid")
 
-            run_status, _, run_body = app.handle_request(
-                "POST",
-                "/api/v1/quality/cleanup/run",
-                {"Content-Type": "application/json"},
-                json.dumps({"task_id": task.id, "paths": [dead_path], "allow_alive": False}).encode(),
+            for flag in (False, "false"):
+                with self.subTest(allow_alive=flag):
+                    run_status, _, run_body = app.handle_request(
+                        "POST", "/api/v1/quality/cleanup/run", {"Content-Type": "application/json"},
+                        json.dumps({"task_id": task.id, "paths": [dead_path], "allow_alive": flag}).encode(),
+                    )
+                    self.assertEqual(run_status, 200)
+                    self.assertEqual(json.loads(run_body)["skipped"][0]["reason"], "share_still_alive")
+                    self.assertTrue((destination / "dead.strm").exists())
+            invalid_status, _, _ = app.handle_request(
+                "POST", "/api/v1/quality/cleanup/run", {"Content-Type": "application/json"},
+                json.dumps({"task_id": task.id, "paths": [dead_path], "allow_alive": "maybe"}).encode(),
             )
-            run_payload = json.loads(run_body)
-            self.assertEqual(run_status, 200)
-            self.assertEqual(len(run_payload["removed"]), 0)
-            self.assertEqual(run_payload["skipped"][0]["reason"], "share_still_alive")
+            self.assertEqual(invalid_status, 400)
             self.assertTrue((destination / "dead.strm").exists())
 
             allowed_status, _, allowed_body = app.handle_request(
@@ -2263,9 +2275,10 @@ class ApiTasksMediaEnricherTests(unittest.TestCase):
             payload2 = api_tasks(store, media_enricher=enricher)
             self.assertEqual(len(calls), 1)
 
-    def test_webapp_overview_enriches_through_resolver(self):
+    def test_webapp_overview_does_not_enrich_text_only_queue(self):
         import tempfile
         from pathlib import Path
+        from unittest.mock import Mock
 
         from app.task_store import TaskStore
         from app.web import WebApp
@@ -2274,21 +2287,14 @@ class ApiTasksMediaEnricherTests(unittest.TestCase):
             store = TaskStore(Path(tmp) / "tasks.db")
             task = store.upsert_task("web", "", "https://115cdn.com/s/web")
             store.patch_metadata(task.id, {"tmdb_id": "10974", "type": "movie", "title": "龙兄虎弟"})
-
-            from app.media.classify import enrich_task_media_metadata
-
-            class FakeResolver:
-                enabled = True
-
-                def lookup(self, tmdb_id, media_type, name):
-                    return {"ok": True, "poster_path": "/p.jpg", "genres": [], "vote_average": 7.0, "release_date": "1986-08-16"}
-
-            app = WebApp(store, media_enricher=lambda store, tasks: enrich_task_media_metadata(store, tasks, FakeResolver()))
-            status, headers, body = app.handle_request("GET", "/api/v1/overview", {}, b"")
+            enricher = Mock(side_effect=AssertionError("overview has no poster surface"))
+            app = WebApp(store, media_enricher=enricher)
+            status, _headers, body = app.handle_request("GET", "/api/v1/overview", {}, b"")
             self.assertEqual(status, 200)
             payload = json.loads(body)
             item = next(i for i in payload["tasks"]["items"] if i["id"] == task.id)
-            self.assertEqual(item["metadata"]["poster_path"], "/p.jpg")
+            self.assertNotIn("poster_path", item["metadata"])
+            enricher.assert_not_called()
 
 
 class HealthRouteGuardFieldsTests(unittest.TestCase):
@@ -2378,10 +2384,9 @@ class EmbyDashboardTests(unittest.TestCase):
         self.assertEqual(names, sorted(names))
         lib = next(lib for lib in payload["libraries"] if lib["name"] == "Strm欧美电影")
         self.assertEqual(lib["count"], 42)
-        self.assertIn("apiKey=secret-key", lib["poster_url"])
-        # Library cover art prefers the virtual-folder root item (lib2), not a
-        # Movie/Series poster from inside the library.
-        self.assertIn("/Items/lib2/Images/Primary", lib["poster_url"])
+        self.assertNotIn("secret-key", json.dumps(payload))
+        # Same-origin cover art names the virtual-folder root, not an item inside it.
+        self.assertEqual(lib["poster_url"], "/api/v1/emby/images/lib2/280")
         self.assertIn("recent", payload)
         self.assertEqual(len(payload["recent"]), 1)
         recent = payload["recent"][0]
@@ -2390,7 +2395,7 @@ class EmbyDashboardTests(unittest.TestCase):
         self.assertEqual(recent["year"], 2022)
         self.assertEqual(recent["rating"], 8.2)
         self.assertEqual(recent["genres"], ["剧情", "奇幻"])
-        self.assertIn("/Items/recent1/Images/Primary?maxHeight=420", recent["poster_url"])
+        self.assertEqual(recent["poster_url"], "/api/v1/emby/images/recent1/420")
 
     def test_dashboard_not_configured_and_caching(self):
         from app.web_api import api_emby_dashboard, _reset_emby_dashboard_cache
@@ -2425,7 +2430,8 @@ class EmbyDashboardTests(unittest.TestCase):
         from app.web_api import emby_image_url
 
         url = emby_image_url("http://emby:8096", "id-1", max_height=280, api_key="k/secret")
-        self.assertEqual(url, "http://emby:8096/emby/Items/id-1/Images/Primary?maxHeight=280&apiKey=k%2Fsecret")
+        self.assertEqual(url, "/api/v1/emby/images/id-1/280")
+        self.assertNotIn("k/secret", url)
 
 
 if __name__ == "__main__":

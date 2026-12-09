@@ -30,8 +30,8 @@ class TaskCommandAndLeaseTests(unittest.TestCase):
             claimed = store.claim_next_command("runner-a", now=1.0)
             self.assertEqual(claimed["command_type"], "emby_check")
             self.assertIsNone(store.claim_next_command("runner-b", now=1.0))
-            self.assertFalse(store.complete_command(claimed["id"], "wrong-token", result={"ok": True}))
-            self.assertTrue(store.complete_command(claimed["id"], claimed["claim_token"], result={"ok": True}))
+            self.assertFalse(store.complete_command(claimed["id"], "wrong-token", result={"ok": True}, now=2.0))
+            self.assertTrue(store.complete_command(claimed["id"], claimed["claim_token"], result={"ok": True}, now=2.0))
             self.assertIsNone(store.claim_next_command("runner-a", now=2.0))
 
     def test_runner_lease_is_exclusive(self):
@@ -103,7 +103,7 @@ class TaskCommandAndLeaseTests(unittest.TestCase):
             store.enqueue_command(
                 task.id,
                 "invalidate_share",
-                {"observed_state": "unavailable"},
+                {"observed_state": "unavailable", "own_share_code": "owncode", "own_share_receive_code": "1212"},
                 idempotency_key="invalid-share:1",
                 actor="probe",
             )

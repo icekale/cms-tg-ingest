@@ -22,6 +22,7 @@ def _constant_time_equals(provided: object, expected: object) -> bool:
 import json
 import mimetypes
 import time
+import http.client
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,7 +58,7 @@ from .self_share_settings import (
     resolve_self_share_receive_cid,
     resolve_self_share_review_policy,
 )
-from .integration_credentials import resolve_ai_credentials, resolve_emby_credentials, resolve_tmdb_credentials
+from .integration_credentials import IntegrationCredentials
 from .release_quality import quality_from_names
 from .strm_mode import STRM_MODE_LABELS
 from .clients.hdhive import HdhiveProxyError
@@ -71,6 +72,8 @@ from .web_api import (
     api_cms_version,
     api_tasks,
     api_emby_dashboard,
+    emby_image_url,
+    _reset_emby_dashboard_cache,
     check_cms_strm_guard,
     check_cms_direct_strm_guard,
     check_cms_os_strm_guard,
@@ -82,6 +85,7 @@ from .web_api import (
     serialize_health,
     serialize_hdhive,
     serialize_hdhive_subscription,
+    serialize_background_job_status,
     task_display_title,
     _safe_url,
 )
@@ -1100,6 +1104,31 @@ def _quality_task_id(value: object) -> int | None:
     return task_id if 1 <= task_id <= QualityAutomation.MAX_TASK_ID else None
 
 
+def _task_api_id(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= QualityAutomation.MAX_TASK_ID else None
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+        return None
+    try:
+        task_id = int(value)
+    except (ValueError, OverflowError):
+        return None
+    return task_id if 1 <= task_id <= QualityAutomation.MAX_TASK_ID else None
+
+
+def _request_bool(value: object) -> bool:
+    """Accept JSON booleans and their form equivalents on write endpoints."""
+    if isinstance(value, (bool, int, str)):
+        text = str(value).strip().lower()
+        if text in {"true", "1", "on", "yes"}:
+            return True
+        if text in {"false", "0", "off", "no"}:
+            return False
+    raise ValueError("invalid boolean")
+
+
 def _quality_action_result(result: dict[str, object]) -> dict[str, object]:
     payload = dict(result)
     task = payload.get("task")
@@ -1430,6 +1459,7 @@ class WebApp:
         emby_client: Any | None = None,
         tmdb_resolver: Any | None = None,
         ai_classifier: Any | None = None,
+        integration_credentials: IntegrationCredentials | None = None,
     ):
         self.store = store
         self.web_token = web_token
@@ -1455,16 +1485,9 @@ class WebApp:
         self.emby_client = emby_client
         self.tmdb_resolver = tmdb_resolver
         self.ai_classifier = ai_classifier
-        # 环境快照：凭据「恢复环境配置」时把客户端实例还原成 .env 原始值。
-        # 保存凭据会热更新实例，不清除时会覆盖 env 值，故在此先记录。
-        self._env_emby_base_url = str(getattr(emby_client, "base_url", "") or "")
-        self._env_emby_api_key = str(getattr(emby_client, "api_key", "") or "")
-        self._env_tmdb_api_key = str(getattr(tmdb_resolver, "api_key", "") or "")
-        self._env_tmdb_bearer_token = str(getattr(tmdb_resolver, "bearer_token", "") or "")
-        self._env_ai_enabled = bool(getattr(ai_classifier, "enabled_flag", False))
-        self._env_ai_base_url = str(getattr(ai_classifier, "base_url", "") or "")
-        self._env_ai_model = str(getattr(ai_classifier, "model", "") or "")
-        self._env_ai_api_key = str(getattr(ai_classifier, "api_key", "") or "")
+        self.integration_credentials = integration_credentials or IntegrationCredentials(
+            store, emby_client, tmdb_resolver, ai_classifier
+        )
         self.cms_guard_container = str(cms_guard_container or "cloud-media-sync").strip()
         self.cms_guard_docker_socket = str(cms_guard_docker_socket or "").strip()
         self.cms_guard_marker = str(cms_guard_marker or "").strip()
@@ -1546,18 +1569,6 @@ class WebApp:
         resolved = resolve_self_share_review_policy(self.store, self.self_share_config)
         return {"mode": resolved.mode, "seconds": resolved.seconds, "source": resolved.source}
 
-    def _emby_credentials_payload(self) -> dict[str, Any]:
-        resolved = resolve_emby_credentials(self.store, self.emby_client)
-        return resolved.masked_payload()
-
-    def _tmdb_credentials_payload(self) -> dict[str, Any]:
-        resolved = resolve_tmdb_credentials(self.store, self.tmdb_resolver)
-        return resolved.masked_payload()
-
-    def _ai_credentials_payload(self) -> dict[str, Any]:
-        resolved = resolve_ai_credentials(self.store, self.ai_classifier)
-        return resolved.masked_payload()
-
     def _wash_context(self, task: Any) -> tuple[Any, str, str, Any]:
         """洗版上下文：HDHive 服务、TMDB ID、媒体类型与当前库内版本质量。"""
         service = self.hdhive_service
@@ -1583,6 +1594,15 @@ class WebApp:
             task.title,
         )
         return service, tmdb_id, media_type, current
+
+    def _emby_credentials_payload(self) -> dict[str, Any]:
+        return self.integration_credentials.payload("emby")
+
+    def _tmdb_credentials_payload(self) -> dict[str, Any]:
+        return self.integration_credentials.payload("tmdb")
+
+    def _ai_credentials_payload(self) -> dict[str, Any]:
+        return self.integration_credentials.payload("ai")
 
     def _session_token(self, now: float) -> str:
         """Signed session value: <expires>:<username>:<hmac-sha256>."""
@@ -1904,17 +1924,15 @@ class WebApp:
         except (TypeError, ValueError):
             return 400, {"Content-Type": "text/plain; charset=utf-8"}, b"Bad Request"
 
-        # Username/password mode: login/logout are unauthenticated entry
-        # points; everything else requires a valid session cookie.
+        # Changing the session signing key requires a valid existing session.
         if self._username_authentication:
             if method == "POST" and parsed.path == _LOGIN_PATH:
                 return self._handle_login(body)
             if method == "GET" and parsed.path == _LOGIN_PATH:
                 return 200, {"Content-Type": "text/html; charset=utf-8"}, self._login_page().encode("utf-8")
             if method == "POST" and parsed.path == _LOGOUT_PATH:
-                # Rotate the signing key so every previously issued session
-                # cookie is invalidated server-side (a stateless signature
-                # alone cannot distinguish "logged out" from "cookie copy").
+                if self._authorization_source(parsed.path, headers) != "session":
+                    return 303, {"Location": _LOGIN_PATH}, b""
                 self._session_key = secrets.token_hex(32)
                 return 303, {"Location": "/login", "Set-Cookie": self._clear_session_cookie()}, b""
             if not self._authorized(parsed.path, headers):
@@ -2122,6 +2140,47 @@ class WebApp:
             response_headers["Cache-Control"] = "no-cache"
         return 200, response_headers, candidate.read_bytes()
 
+    def _serve_emby_image(self, path: str, auth_headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+        headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", **auth_headers}
+        credentials = self.integration_credentials.current("emby")
+        if not credentials.configured:
+            return 404, headers, b"Not Found"
+        parts = path.removeprefix("/api/v1/emby/images/").split("/")
+        if len(parts) != 2 or parts[1] not in {"280", "420"}:
+            return 400, headers, b"Invalid image path"
+        item_id, height = parts
+        if emby_image_url(credentials.base_url, item_id, max_height=int(height)) != path:
+            return 400, headers, b"Invalid image path"
+        # Connect only to the configured Emby origin. HTTPConnection never
+        # follows redirects or forwards the token to a different origin.
+        try:
+            base = urlparse(credentials.base_url)
+            if base.scheme not in {"http", "https"} or not base.hostname or base.username is not None or base.query or base.fragment:
+                return 502, headers, b"Invalid Emby address"
+            _ = base.port
+            if any(char in base.path for char in "\r\n\\"):
+                return 502, headers, b"Invalid Emby address"
+            transport = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+            connection = transport(base.hostname, base.port, timeout=10)
+            try:
+                target = f"{base.path.rstrip('/')}/emby/Items/{item_id}/Images/Primary?maxHeight={height}"
+                connection.request("GET", target, headers={"X-Emby-Token": credentials.api_key, "Accept": "image/*"})
+                with connection.getresponse() as response:
+                    content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if response.status == 404:
+                        return 404, headers, b"Image not found"
+                    if response.status != 200 or content_type not in {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}:
+                        return 502, headers, b"Invalid image response"
+                    limit = 5 * 1024 * 1024
+                    payload = response.read(limit + 1)
+                    if len(payload) > limit:
+                        return 502, headers, b"Image too large"
+            finally:
+                connection.close()
+        except (OSError, http.client.HTTPException, ValueError):
+            return 502, headers, b"Emby image unavailable"
+        return 200, {"Content-Type": content_type, **headers}, payload
+
     def _hdhive_owner_chat_id(self, service: Any) -> str:
         value = str(getattr(service, "default_chat_id", "") or "").strip()
         if value:
@@ -2180,6 +2239,14 @@ class WebApp:
     ) -> tuple[int, dict[str, str], bytes]:
         if method == "POST" and not self.task_engine_enabled:
             return self._write_gate_rejection(auth_headers, api=True)
+        if method == "GET" and path.startswith("/api/v1/emby/images/"):
+            return self._serve_emby_image(path, auth_headers)
+        task_parts = path.split("/", 5)
+        if len(task_parts) >= 5 and path.startswith("/api/v1/tasks/") and task_parts[4] != "purge":
+            raw_task_id = task_parts[4]
+            if not raw_task_id.isascii() or not raw_task_id.isdecimal() or _task_api_id(raw_task_id) is None:
+                status, response_headers, response_body = api_response({"error": "invalid_task_id"}, status=400)
+                return status, {**response_headers, **auth_headers}, response_body
         if method == "POST" and path == "/api/v1/assistant/chat":
             try:
                 values = self._api_body(body, headers)
@@ -2202,10 +2269,11 @@ class WebApp:
             session_id = assistant.resolve_chat_session_id(
                 session_id, assistant.assistant_session_dir(self.store)
             )
-            try:
-                task_id = int(values.get("task_id") or 0)
-            except (TypeError, ValueError):
-                task_id = 0
+            raw_task_id = values.get("task_id")
+            task_id = 0 if raw_task_id in (None, "", 0, "0") else _task_api_id(raw_task_id)
+            if task_id is None:
+                status, response_headers, response_body = api_response({"error": "invalid_task_id"}, status=400)
+                return status, {**response_headers, **auth_headers}, response_body
             if not assistant.resolve_pi_binary():
                 status, response_headers, response_body = api_response(
                     {
@@ -2260,18 +2328,22 @@ class WebApp:
                     status=400,
                 )
                 return status, {**response_headers, **auth_headers}, response_body
-            raw_ids = values.get("ids") or []
-            if isinstance(raw_ids, str):
-                raw_ids = [raw_ids]
+            raw_ids = values.get("ids")
+            if not isinstance(raw_ids, list):
+                status, response_headers, response_body = api_response({"error": "invalid_task_ids"}, status=400)
+                return status, {**response_headers, **auth_headers}, response_body
             ids: list[int] = []
             for value in raw_ids:
-                try:
-                    candidate = int(value)
-                except (TypeError, ValueError):
-                    continue
-                if candidate > 0:
-                    ids.append(candidate)
-            dry_run = bool(values.get("dry_run"))
+                task_id = _task_api_id(value)
+                if task_id is None:
+                    status, response_headers, response_body = api_response({"error": "invalid_task_id"}, status=400)
+                    return status, {**response_headers, **auth_headers}, response_body
+                ids.append(task_id)
+            try:
+                dry_run = _request_bool(values.get("dry_run", False))
+            except ValueError:
+                status, response_headers, response_body = api_response({"error": "invalid_dry_run"}, status=400)
+                return status, {**response_headers, **auth_headers}, response_body
             deleted: list[dict[str, Any]] = []
             rejected: list[dict[str, Any]] = []
             for task_id in ids:
@@ -2364,6 +2436,16 @@ class WebApp:
             if not slug:
                 status, response_headers, response_body = api_response({"error": "wash_slug_required", "message": "缺少资源 slug"}, status=400)
                 return status, {**response_headers, **auth_headers}, response_body
+            # Keep older service adapters callable for requests that don't use the quote API.
+            from .hdhive_subscriptions import HdhiveSubscriptionService
+
+            quote_fields = {}
+            if isinstance(service, HdhiveSubscriptionService) or "expected_unlock_points" in values or "confirmation_token" in values:
+                quote_fields = {
+                    "expected_unlock_points": values.get("expected_unlock_points"),
+                    "confirmation_token": str(values.get("confirmation_token") or ""),
+                    "source_task_id": task.id,
+                }
             try:
                 result = service.wash_unlock(
                     slug=slug,
@@ -2372,6 +2454,7 @@ class WebApp:
                     current_quality=current,
                     chat_id=str(task.chat_id or ""),
                     confirmed=confirmed,
+                    **quote_fields,
                 )
             except ValueError as exc:
                 status, response_headers, response_body = api_response({"error": "wash_rejected", "message": str(exc)}, status=400)
@@ -2379,6 +2462,10 @@ class WebApp:
             except Exception as exc:  # noqa: BLE001
                 status, response_headers, response_body = api_response({"error": "wash_unlock_failed", "message": str(exc)}, status=502)
                 return status, {**response_headers, **auth_headers}, response_body
+            if "confirmation_token" in result:
+                # This short-lived quote reference belongs in this response, unlike upstream credentials.
+                result = dict(result)
+                result["quote_id"] = result.pop("confirmation_token")
             status, response_headers, response_body = api_response({"wash": result})
             return status, {**response_headers, **auth_headers}, response_body
         if method == "DELETE" and path.startswith("/api/v1/tasks/"):
@@ -2417,6 +2504,7 @@ class WebApp:
             return status, {**response_headers, **auth_headers}, response_body
         if method == "POST" and path in {
             "/api/v1/quality/action/execute",
+            "/api/v1/quality/action/reprocess",
             "/api/v1/quality/action/snooze",
             "/api/v1/quality/action/ignore",
             "/api/v1/quality/action/resume",
@@ -2459,7 +2547,13 @@ class WebApp:
                         {"error": "task_not_found"}, status=404
                     )
                     return status, {**response_headers, **auth_headers}, response_body
-                check_shares = bool(values.get("check_shares"))
+                try:
+                    check_shares = _request_bool(values.get("check_shares", False))
+                except ValueError:
+                    status, response_headers, response_body = api_response(
+                        {"error": "invalid_check_shares"}, status=400
+                    )
+                    return status, {**response_headers, **auth_headers}, response_body
                 candidates = self.quality_automation.stale_strm_candidates(task, check_shares=check_shares)
                 status, response_headers, response_body = api_response(
                     {"enabled": True, "task_id": task_id, "candidates": candidates}
@@ -2471,7 +2565,13 @@ class WebApp:
                     {"error": "invalid_paths"}, status=400
                 )
                 return status, {**response_headers, **auth_headers}, response_body
-            allow_alive = bool(values.get("allow_alive"))
+            try:
+                allow_alive = _request_bool(values.get("allow_alive", False))
+            except ValueError:
+                status, response_headers, response_body = api_response(
+                    {"error": "invalid_allow_alive"}, status=400
+                )
+                return status, {**response_headers, **auth_headers}, response_body
             result = self.quality_automation.cleanup_stale_strm(
                 task_id, [str(item) for item in raw_paths], actor="web", allow_alive=allow_alive
             )
@@ -2633,7 +2733,6 @@ class WebApp:
                     limit=20,
                     open_only=True,
                     lifecycle_actions_enabled=self.task_engine_enabled,
-                    media_enricher=self.media_enricher,
                 ),
                 "health": serialize_health(
                     self.store,
@@ -2764,6 +2863,21 @@ class WebApp:
         if method == "GET" and path == "/api/v1/quality/runs":
             status, response_headers, response_body = api_response(
                 api_quality_runs(self.store, limit=30, days=30)
+            )
+            return status, {**response_headers, **auth_headers}, response_body
+        if method == "GET" and len(parts) == 5 and parts[3:4] == ["hdhive"] and parts[4] == "jobs":
+            status, response_headers, response_body = api_response(
+                {"error": "job_key_required"}, status=400
+            )
+            return status, {**response_headers, **auth_headers}, response_body
+        if method == "GET" and len(parts) == 6 and parts[3:5] == ["hdhive", "jobs"]:
+            key = unquote(parts[5])
+            if not key.startswith("hdhive:"):
+                status, response_headers, response_body = api_response({"error": "invalid_job_key"}, status=400)
+                return status, {**response_headers, **auth_headers}, response_body
+            job = serialize_background_job_status(self.background_jobs, key)
+            status, response_headers, response_body = api_response(
+                {"job": job}, status=200 if job is not None else 404
             )
             return status, {**response_headers, **auth_headers}, response_body
         if method == "GET" and path == "/api/v1/hdhive":
@@ -2916,115 +3030,22 @@ class WebApp:
                 {"self_share_review": self._self_share_review_payload()}
             )
             return status, {**response_headers, **auth_headers}, response_body
-        if method == "POST" and path == "/api/v1/settings/emby-credentials":
+        if method == "POST" and path in {
+            "/api/v1/settings/emby-credentials", "/api/v1/settings/tmdb-credentials", "/api/v1/settings/ai-credentials",
+        }:
+            group = path.rsplit("/", 1)[-1].removesuffix("-credentials")
             try:
                 values = self._api_body(body, headers)
-                clear = values.get("clear") is True or str(values.get("clear") or "").lower() in {"1", "true", "yes"}
-                if clear:
-                    self.store.clear_emby_base_url_override()
-                    self.store.clear_emby_api_key_override()
-                    if self.emby_client is not None:
-                        self.emby_client.base_url = self._env_emby_base_url
-                        self.emby_client.api_key = self._env_emby_api_key
-                else:
-                    base_url = str(values.get("base_url") or "").strip()
-                    api_key = str(values.get("api_key") or "").strip()
-                    if not base_url and not api_key:
-                        raise ValueError("请提供 Emby 地址或 API Key 至少一项")
-                    if base_url:
-                        self.store.set_emby_base_url_override(base_url)
-                    if api_key:
-                        self.store.set_emby_api_key_override(api_key)
-                    if self.emby_client is not None:
-                        resolved = resolve_emby_credentials(self.store, self.emby_client)
-                        if resolved.base_url:
-                            self.emby_client.base_url = resolved.base_url
-                        if resolved.api_key:
-                            self.emby_client.api_key = resolved.api_key
-            except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+                clear = _request_bool(values.get("clear", False))
+                if "enabled" in values:
+                    values["enabled"] = _request_bool(values["enabled"])
+                resolved = self.integration_credentials.update(group, values, clear=clear)
+            except (ValueError, TypeError) as exc:
                 status, response_headers, response_body = api_response({"error": str(exc)}, status=400)
                 return status, {**response_headers, **auth_headers}, response_body
-            status, response_headers, response_body = api_response(
-                {"emby_credentials": self._emby_credentials_payload()}
-            )
-            return status, {**response_headers, **auth_headers}, response_body
-        if method == "POST" and path == "/api/v1/settings/tmdb-credentials":
-            try:
-                values = self._api_body(body, headers)
-                clear = values.get("clear") is True or str(values.get("clear") or "").lower() in {"1", "true", "yes"}
-                if clear:
-                    self.store.clear_tmdb_api_key_override()
-                    self.store.clear_tmdb_bearer_token_override()
-                    if self.tmdb_resolver is not None:
-                        self.tmdb_resolver.api_key = self._env_tmdb_api_key
-                        self.tmdb_resolver.bearer_token = self._env_tmdb_bearer_token
-                else:
-                    api_key = str(values.get("api_key") or "").strip()
-                    bearer_token = str(values.get("bearer_token") or "").strip()
-                    if not api_key and not bearer_token:
-                        raise ValueError("请提供 TMDB API Key 或 Bearer Token 至少一项")
-                    if api_key:
-                        self.store.set_tmdb_api_key_override(api_key)
-                    if bearer_token:
-                        self.store.set_tmdb_bearer_token_override(bearer_token)
-                    if self.tmdb_resolver is not None:
-                        resolved = resolve_tmdb_credentials(self.store, self.tmdb_resolver)
-                        if resolved.api_key:
-                            self.tmdb_resolver.api_key = resolved.api_key
-                        if resolved.bearer_token:
-                            self.tmdb_resolver.bearer_token = resolved.bearer_token
-            except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-                status, response_headers, response_body = api_response({"error": str(exc)}, status=400)
-                return status, {**response_headers, **auth_headers}, response_body
-            status, response_headers, response_body = api_response(
-                {"tmdb_credentials": self._tmdb_credentials_payload()}
-            )
-            return status, {**response_headers, **auth_headers}, response_body
-        if method == "POST" and path == "/api/v1/settings/ai-credentials":
-            try:
-                values = self._api_body(body, headers)
-                clear = values.get("clear") is True or str(values.get("clear") or "").lower() in {"1", "true", "yes"}
-                if clear:
-                    self.store.clear_openai_enabled_override()
-                    self.store.clear_openai_base_url_override()
-                    self.store.clear_openai_model_override()
-                    self.store.clear_openai_api_key_override()
-                    if self.ai_classifier is not None:
-                        self.ai_classifier.enabled_flag = self._env_ai_enabled
-                        self.ai_classifier.base_url = self._env_ai_base_url
-                        self.ai_classifier.model = self._env_ai_model
-                        self.ai_classifier.api_key = self._env_ai_api_key
-                else:
-                    has_any = any(
-                        key in values
-                        for key in ("enabled", "base_url", "model", "api_key")
-                    )
-                    if not has_any:
-                        raise ValueError("请至少提供一项 AI 识别设置")
-                    if "enabled" in values:
-                        enabled = values.get("enabled") is True or str(values.get("enabled") or "").lower() in {"1", "true", "yes"}
-                        self.store.set_openai_enabled_override(enabled)
-                    if str(values.get("base_url") or "").strip():
-                        self.store.set_openai_base_url_override(str(values.get("base_url")).strip())
-                    if str(values.get("model") or "").strip():
-                        self.store.set_openai_model_override(str(values.get("model")).strip())
-                    if str(values.get("api_key") or "").strip():
-                        self.store.set_openai_api_key_override(str(values.get("api_key")).strip())
-                    if self.ai_classifier is not None:
-                        resolved = resolve_ai_credentials(self.store, self.ai_classifier)
-                        self.ai_classifier.enabled_flag = resolved.enabled
-                        if resolved.base_url:
-                            self.ai_classifier.base_url = resolved.base_url
-                        if resolved.model:
-                            self.ai_classifier.model = resolved.model
-                        if resolved.api_key:
-                            self.ai_classifier.api_key = resolved.api_key
-            except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-                status, response_headers, response_body = api_response({"error": str(exc)}, status=400)
-                return status, {**response_headers, **auth_headers}, response_body
-            status, response_headers, response_body = api_response(
-                {"ai_credentials": self._ai_credentials_payload()}
-            )
+            if group == "emby":
+                _reset_emby_dashboard_cache()
+            status, response_headers, response_body = api_response({f"{group}_credentials": resolved})
             return status, {**response_headers, **auth_headers}, response_body
         if method == "POST" and path.startswith("/api/v1/tasks/") and path.endswith("/strm-mode"):
             raw_id = path.removeprefix("/api/v1/tasks/").removesuffix("/strm-mode")
@@ -3078,6 +3099,7 @@ def start_web_server(
     tmdb_resolver: Any | None = None,
     emby_client: Any | None = None,
     ai_classifier: Any | None = None,
+    integration_credentials: IntegrationCredentials | None = None,
 ) -> ThreadingHTTPServer:
     app = WebApp(
         store,
@@ -3108,6 +3130,7 @@ def start_web_server(
         emby_client=emby_client,
         tmdb_resolver=tmdb_resolver,
         ai_classifier=ai_classifier,
+        integration_credentials=integration_credentials,
     )
     sse_capacity = BoundedSemaphore(max(1, int(SSE_MAX_CLIENTS)))
 

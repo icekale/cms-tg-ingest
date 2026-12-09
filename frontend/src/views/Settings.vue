@@ -31,6 +31,7 @@ async function load() {
   loading.value = true
   try {
     settings.value = await api.settings()
+    aiEnabled.value = settings.value.ai_credentials?.enabled === true
     cms.value = await api.cmsVersion()
     cms.value.interval_minutes = Number.isFinite(Number(cms.value.interval_seconds))
       ? Math.round(cms.value.interval_seconds / 60)
@@ -163,14 +164,17 @@ async function clearTmdbCredentials() {
 }
 
 async function saveAiCredentials() {
-  const payload = { enabled: !!aiEnabled.value }
+  const payload = {}
+  if (aiEnabled.value !== Boolean(settings.value.ai_credentials?.enabled)) payload.enabled = aiEnabled.value
   if (aiBaseUrl.value.trim()) payload.base_url = aiBaseUrl.value.trim()
   if (aiModel.value.trim()) payload.model = aiModel.value.trim()
   if (aiApiKey.value.trim()) payload.api_key = aiApiKey.value.trim()
+  if (!Object.keys(payload).length) return
   savingAi.value = true
   try {
     const result = await api.setAiCredentials(payload)
     settings.value.ai_credentials = result.ai_credentials
+    aiEnabled.value = result.ai_credentials.enabled === true
     aiBaseUrl.value = ''
     aiModel.value = ''
     aiApiKey.value = ''
@@ -182,6 +186,10 @@ async function clearAiCredentials() {
   try {
     const result = await api.clearAiCredentials()
     settings.value.ai_credentials = result.ai_credentials
+    aiEnabled.value = result.ai_credentials.enabled === true
+    aiBaseUrl.value = ''
+    aiModel.value = ''
+    aiApiKey.value = ''
     message.success('已恢复环境配置中的 AI 识别设置')
   } catch (err) { message.error(err.message) }
 }

@@ -16,7 +16,7 @@
 # 就自动回滚，绝不把"守卫失效的 CMS"留在线上。与 verify.sh、doctor.py 的
 # cms_strm_guard 检查形成"升级闭环 + 日常监控"。
 
-set -eu
+set -euo pipefail
 
 CMS_DIR="${1:-}"
 NEW_VERSION="${2:-}"
@@ -49,94 +49,58 @@ fi
 
 cd "$CMS_DIR"
 
-# 提取目标服务名（services: 下的第一个顶层服务键）
-SERVICE=$(awk '/^services:/{in_services=1; next} in_services && /^  [A-Za-z0-9_-]+:/{name=$1; sub(/:$/,"",name); print name; exit}' "$COMPOSE_FILE")
-SERVICE="${SERVICE:-cloud-media-sync}"
-echo "==> 目标服务: $SERVICE"
-
-# 仅在目标服务块内替换 image 行（多服务 compose 时不影响其它服务）
-set_image() {
-    local new_image="$1"
-    awk -v svc="$SERVICE" -v img="$new_image" '
-        /^services:/ { in_services=1; print; next }
-        in_services && /^[^ ]/ { in_services=0 }
-        in_services && /^  [A-Za-z0-9_-]+:/ {
-            name=$1; sub(/:$/, "", name)
-            in_target = (name == svc)
-            print; next
-        }
-        in_target && /^    image:/ { sub(/image:.*/, "image: " img) }
-        { print }
-    ' "$COMPOSE_FILE" > "$COMPOSE_FILE.tmp" && mv "$COMPOSE_FILE.tmp" "$COMPOSE_FILE"
+# Never infer the CMS service from the order of a Compose file.
+SERVICE="${CMS_SERVICE:-cloud-media-sync}"
+[[ "$SERVICE" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail "CMS_SERVICE 格式错误"
+command -v jq >/dev/null || fail "读取 Compose 配置需要 jq"
+PATCHER="$(dirname "$VERIFY_SCRIPT")/compose-image.awk"
+[ -r "$PATCHER" ] || fail "缺少 compose-image.awk，请复制完整脚本目录"
+service_image() {
+    docker compose config --format json | jq -er --arg service "$SERVICE" '.services[$service].image | strings | select(length > 0)'
 }
-
-# 记录当前 image 标签（回滚基线）
-CURRENT_IMAGE=$(grep -E '^[[:space:]]+image:[[:space:]]+' "$COMPOSE_FILE" | head -1 | sed -E 's/^[[:space:]]+image:[[:space:]]*//' | tr -d '"'"'"' ')
-if [ -z "$CURRENT_IMAGE" ]; then
-    fail "无法从 $COMPOSE_FILE 读取当前 image 标签"
-fi
-echo "==> 当前 image: $CURRENT_IMAGE"
-
-# 备份 compose
-STAMP=$(date +%Y%m%d-%H%M%S)
-cp "$COMPOSE_FILE" "$COMPOSE_FILE.bak-$STAMP"
-echo "==> 已备份 compose: $COMPOSE_FILE.bak-$STAMP"
-
-# 切换标签（若指定新版本）
+CURRENT_IMAGE=$(service_image) || fail "Compose 配置中没有带镜像的服务 $SERVICE"
+echo "==> 目标服务: $SERVICE ($CURRENT_IMAGE)"
 TARGET_IMAGE="$CURRENT_IMAGE"
+BACKUP=""
+TEMP_FILE=""
+trap 'if [[ -n "$TEMP_FILE" ]]; then rm -f -- "$TEMP_FILE"; fi' EXIT
 if [ -n "$NEW_VERSION" ]; then
-    if echo "$NEW_VERSION" | grep -qE '^[A-Za-z0-9._-]+$'; then
+    if [[ "$NEW_VERSION" =~ ^[A-Za-z0-9_.-]+$ ]]; then
         TARGET_IMAGE="imaliang/cloud-media-sync:$NEW_VERSION"
     else
         TARGET_IMAGE="$NEW_VERSION"
     fi
-    set_image "$TARGET_IMAGE"
-    echo "==> 切换 image 标签: $CURRENT_IMAGE -> $TARGET_IMAGE"
-else
-    echo "==> 未指定新版本，保持当前标签（重装验证守卫）"
+    [[ "$TARGET_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_./:@-]*$ ]] || fail "镜像引用格式错误"
+    TEMP_FILE=$(mktemp "./.cms-compose.XXXXXX")
+    cp -p -- "$COMPOSE_FILE" "$TEMP_FILE"
+    awk -v service="$SERVICE" -v image="$TARGET_IMAGE" -f "$PATCHER" "$COMPOSE_FILE" > "$TEMP_FILE" || fail "服务 $SERVICE 缺少可明确替换的 image 行，原配置已保留"
+    BACKUP=$(mktemp "./$COMPOSE_FILE.bak-XXXXXX")
+    cp -p -- "$COMPOSE_FILE" "$BACKUP"
+    mv -- "$TEMP_FILE" "$COMPOSE_FILE"
+    TEMP_FILE=""
+    if ! resolved=$(service_image) || [[ "$resolved" != "$TARGET_IMAGE" ]]; then
+        cp -p -- "$BACKUP" "$COMPOSE_FILE"
+        fail "生效的 Compose 配置与目标镜像不同，已恢复 $BACKUP"
+    fi
+    echo "==> 已备份 ${BACKUP}，目标镜像 ${TARGET_IMAGE}"
 fi
 
 rollback() {
-    echo "==> 回滚: 恢复 image 标签 $CURRENT_IMAGE"
-    set_image "$CURRENT_IMAGE" 2>/dev/null || true
-    docker compose up -d "$SERVICE" >/dev/null 2>&1 || echo "==> 注意: 回滚重建失败，请手动执行 docker compose up -d" >&2
-}
-
-# 拉取新镜像
-echo "==> 拉取镜像: $TARGET_IMAGE"
-if ! docker compose pull "$SERVICE" 2>&1; then
-    rollback
-    fail "拉取镜像失败，已回滚到 $CURRENT_IMAGE"
-fi
-
-# 重建容器
-echo "==> 重建容器"
-if ! docker compose up -d "$SERVICE" 2>&1; then
-    rollback
-    fail "容器重建失败，已回滚到 $CURRENT_IMAGE"
-fi
-
-# 等容器 running（最多 60s）
-echo "==> 等待容器就绪..."
-CONTAINER_NAME=$(grep -E '^[[:space:]]+container_name:[[:space:]]+' "$COMPOSE_FILE" | head -1 | sed -E 's/^[[:space:]]+container_name:[[:space:]]*//' | tr -d '"'"'"' ')
-CONTAINER_NAME="${CONTAINER_NAME:-cloud-media-sync}"
-for _ in $(seq 1 30); do
-    if docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
-        break
+    local reason="$1"
+    if [[ -n "$BACKUP" ]]; then
+        cp -p -- "$BACKUP" "$COMPOSE_FILE" || fail "${reason}；恢复 Compose 失败，备份位于 $BACKUP"
     fi
-    sleep 2
-done
-if ! docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -q true; then
-    rollback
-    fail "容器 $CONTAINER_NAME 未能在 60s 内进入 running，已回滚到 $CURRENT_IMAGE"
+    if docker compose up -d --no-deps "$SERVICE"; then
+        fail "${reason}；已重新应用原配置 ($CURRENT_IMAGE)"
+    fi
+    fail "${reason}；回滚也失败，请检查 ${SERVICE}，备份：${BACKUP:-未改动配置}"
+}
+if ! docker compose pull "$SERVICE"; then
+    if [[ -n "$BACKUP" ]]; then cp -p -- "$BACKUP" "$COMPOSE_FILE"; fi
+    fail "拉取镜像失败；原容器未切换"
 fi
-echo "==> 容器 running"
-
-# 验证守卫（本机模式，无 SSH 参数）
-echo "==> 验证 STRM 守卫..."
-if "$VERIFY_SCRIPT"; then
-    echo "==> 完成: CMS 已更新到 $TARGET_IMAGE，STRM 守卫正常"
-    exit 0
-fi
-rollback
-fail "STRM 守卫验证失败（CMS 更新可能改变了内部结构），已自动回滚到 $CURRENT_IMAGE"
+docker compose up -d --no-deps "$SERVICE" || rollback "容器重建失败"
+CONTAINER_ID=$(docker compose ps -q "$SERVICE") || rollback "查询目标容器失败"
+[[ "$CONTAINER_ID" =~ ^[a-fA-F0-9]{12,64}$ ]] || rollback "目标服务没有唯一的运行容器"
+CMS_CONTAINER="$CONTAINER_ID" "$VERIFY_SCRIPT" || rollback "新容器的 STRM 守卫验证失败"
+echo "==> 完成: 服务 ${SERVICE} 已更新到 ${TARGET_IMAGE}，STRM 守卫正常"

@@ -29,6 +29,7 @@ export const api = {
   qualityCleanupDryRun: (taskId, checkShares = true) => request('quality/cleanup/dry-run', { method: 'POST', body: JSON.stringify({ task_id: taskId, check_shares: checkShares }) }),
   qualityCleanupRun: (taskId, paths, allowAlive = false) => request('quality/cleanup/run', { method: 'POST', body: JSON.stringify({ task_id: taskId, paths, allow_alive: allowAlive }) }),
   hdhive: () => request('hdhive'),
+  hdhiveJobStatus: (key) => request(`hdhive/jobs/${encodeURIComponent(key)}`),
   setDefaultMode: (mode) => request('settings/strm-mode', { method: 'POST', body: JSON.stringify({ mode }) }),
   setOwnShareReceiveCode: (receive_code) => request('settings/own-share-receive-code', { method: 'POST', body: JSON.stringify({ receive_code }) }),
   clearOwnShareReceiveCode: () => request('settings/own-share-receive-code', { method: 'POST', body: JSON.stringify({ clear: true }) }),
@@ -44,7 +45,9 @@ export const api = {
   setTaskMode: (id, mode) => request(`tasks/${id}/strm-mode`, { method: 'POST', body: JSON.stringify({ mode }) }),
   taskAction: (id, action) => request(`tasks/${id}/actions/${action}`, { method: 'POST' }),
   taskWash: (id) => request(`tasks/${id}/wash`),
-  taskWashUnlock: (id, slug, confirmed = false) => request(`tasks/${id}/wash`, { method: 'POST', body: JSON.stringify({ slug, confirmed }) }),
+  taskWashUnlock: (id, slug, confirmed = false, expected_unlock_points = null, confirmation_token = '') => request(`tasks/${id}/wash`, {
+    method: 'POST', body: JSON.stringify({ slug, confirmed, expected_unlock_points, confirmation_token }),
+  }),
   deleteTask: (id) => request(`tasks/${id}`, { method: 'DELETE' }),
   purgeTasks: (ids, dryRun = false) => request('tasks/purge', { method: 'POST', body: JSON.stringify({ ids, dry_run: dryRun }) }),
   clearHistory: () => request('history/clear', { method: 'POST' }),

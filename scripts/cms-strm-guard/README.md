@@ -86,7 +86,7 @@ CMS_GUARD_FILE=/mnt/user/appdata/cloud-media-sync/config/patches/sitecustomize.p
   ./update-cms.sh /boot/config/plugins/compose.manager/projects/CMS 0.4.9.2
 ```
 
-- `CMS_GUARD_FILE` 指向 `sitecustomize.py`（Unraid 上位于 `/mnt/user/appdata/cloud-media-sync/config/patches/`，与 compose 项目目录不同；不指定时脚本默认在 compose 目录下找，找不到会拒绝更新）。`update-cms.sh` 依赖同目录的 `verify.sh`，两个文件需一起部署。
+- `CMS_GUARD_FILE` 指向 `sitecustomize.py`（Unraid 上位于 `/mnt/user/appdata/cloud-media-sync/config/patches/`，与 compose 项目目录不同；不指定时脚本默认在 compose 目录下找，找不到会拒绝更新）。请复制完整脚本目录（包含 `verify.sh` 与 `compose-image.awk`）。宿主机需有 Docker Compose v2 和 `jq`。脚本默认仅升级 `cloud-media-sync` 服务；服务键不同时显式设置 `CMS_SERVICE`。目标来自 Compose 生效配置，其他服务不参与重建。
 - 不传版本号 = 保持当前标签重装一遍（用于验证守卫部署正确）。
 - 守卫验证失败（CMS 结构变化）→ 自动回滚到旧版本并报错，绝不把守卫失效的 CMS 留在线上。
 - 若新版改了内部方法名：先更新 `sitecustomize.py` 的挂钩逻辑 → 重新部署到 `config/patches/` → 再跑 `update-cms.sh <目录> <新版本>`。

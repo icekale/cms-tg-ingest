@@ -163,6 +163,8 @@ class DirectTaskWorkflow:
         return attach_row_checkpoint(result, self._submission_row(task))
 
     def _submission_row(self, task: TaskSnapshot) -> dict[str, Any] | None:
+        if hasattr(self.store, "row_for_task"):
+            return self.store.row_for_task(task)
         submission_id = task.metadata.get("submission_id") or task.submission_id
         row = None
         if submission_id not in (None, ""):
@@ -180,7 +182,7 @@ class DirectTaskWorkflow:
             return None
         merged = dict(row)
         for key, value in facts.items():
-            if key == "id" or value in (None, "", [], {}, "{}", "[]"):
+            if key in {"id", "status", "cms_submission_status"} or value in (None, "", [], {}, "{}", "[]"):
                 continue
             merged[key] = value
         return merged
@@ -202,7 +204,7 @@ class DirectTaskWorkflow:
     def _accepted_without_task_id(task: TaskSnapshot, row: dict[str, Any]) -> bool:
         if task.metadata.get("cms_submission_accepted") is True:
             return True
-        return str(row.get("status") or "").strip().lower() in _CMS_NO_TASK_ID_STATUSES
+        return str(row.get("cms_submission_status") or row.get("status") or "").strip().lower() in _CMS_NO_TASK_ID_STATUSES
 
     @staticmethod
     def _cms_task_id(detail: dict[str, Any]) -> str:
@@ -260,11 +262,14 @@ class DirectTaskWorkflow:
                 if recovered_existing and operation is not None and operation.status == "started":
                     completed = self.task_store.complete_operation(int(task.id), operation_key, existing)
                     operation = completed or self.task_store.find_operation(int(task.id), operation_key)
+        # A unified row exists before the first CMS submission. Legacy rows
+        # record the CMS outcome in status instead of cms_submission_status.
+        submission_status = str((row or {}).get("cms_submission_status", (row or {}).get("status")) or "").strip().lower()
         if (
             row
             and not cms_task_id
             and not self._accepted_without_task_id(task, row)
-            and str(row.get("status") or "").lower() not in {"failed", "error"}
+            and submission_status not in {"", "failed", "error"}
             and (operation is None or operation.status == "prepared")
         ):
             return StageResult.failed(

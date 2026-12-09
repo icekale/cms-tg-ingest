@@ -43,7 +43,9 @@ class DoctorConfigTests(unittest.TestCase):
             cookie.write_text("UID=1;CID=2", encoding="utf-8")
             from app.task_store import TaskStore
             database = data / "cms-tg-ingest.db"
-            TaskStore(database)
+            runner_store = TaskStore(database)
+            runner_store.acquire_runner_lease("fixture")
+            runner_store.set_runtime_state("task_runner", "running")
             env = {
                 "TG_BOT_TOKEN": "123456:secret-token",
                 "TG_ALLOWED_CHAT_ID": "464100862",
@@ -124,7 +126,9 @@ class DoctorConfigTests(unittest.TestCase):
             token.write_text("{}", encoding="utf-8")
             from app.task_store import TaskStore
             database = data / "cms-tg-ingest.db"
-            TaskStore(database)
+            runner_store = TaskStore(database)
+            runner_store.acquire_runner_lease("fixture")
+            runner_store.set_runtime_state("task_runner", "running")
             store = HdhiveSubscriptionStore(database)
             subscription = store.create_subscription("chat", "hdhive_tv", "slug", "剧集", "255358")
             item = store.upsert_item(subscription.id, "s01e01", "resource", "valid", 1080, 21)
@@ -600,6 +604,23 @@ class CmsStrmGuardCheckTests(unittest.TestCase):
             self.assertIn("schema=1", item.message)
             self.assertIn("legacy_import_executable=0", item.message)
             self.assertIn("write_gate=closed", item.message)
+
+    def test_open_gate_requires_fresh_runner_and_lease(self):
+        from app.task_store import TaskStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "runtime.db"
+            store = TaskStore(db)
+            env = {"DATABASE_PATH": str(db)}
+            store.set_runtime_state("task_runner", "running", updated_at=1)
+            with patch("doctor.time.time", return_value=1000):
+                self.assertFalse(doctor._check_unified_database(env, doctor.RealFilesystem()).ok)
+                store.acquire_runner_lease("worker", now=1000)
+                self.assertFalse(doctor._check_unified_database(env, doctor.RealFilesystem()).ok)
+                store.set_runtime_state("task_runner", "running", updated_at=1000)
+                self.assertTrue(doctor._check_unified_database(env, doctor.RealFilesystem()).ok)
+                store.set_runtime_state("task_runner", "stopped", updated_at=1000)
+                self.assertFalse(doctor._check_unified_database(env, doctor.RealFilesystem()).ok)
 
     def test_unified_database_check_survives_tuple_runtime_rows(self):
         with tempfile.TemporaryDirectory() as tmp:

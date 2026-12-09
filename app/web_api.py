@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import socket
+import threading
 import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -431,9 +432,25 @@ class _UnixDockerLogReader:
                     pass
 
 
-_cms_guard_cache: dict[str, Any] = {"at": 0.0, "value": None}
-_cms_direct_guard_cache: dict[str, Any] = {"at": 0.0, "value": None}
-_cms_os_guard_cache: dict[str, Any] = {"at": 0.0, "value": None}
+_cms_guard_lock = threading.Lock()
+_cms_guard_cache: dict[str, Any] = {}
+
+
+def _cms_guard_logs(container: str, socket_path: str, log_reader: Any, cache_seconds: float) -> str:
+    # Keep one log window, including an empty response for an unavailable container.
+    ttl = max(0.0, float(cache_seconds or 0))
+    key = (container, socket_path)
+    with _cms_guard_lock:
+        if (
+            _cms_guard_cache.get("key") == key
+            and _cms_guard_cache.get("reader") is log_reader
+            and time.monotonic() - _cms_guard_cache["at"] < ttl
+        ):
+            return _cms_guard_cache["logs"]
+        reader = log_reader or _UnixDockerLogReader(socket_path=socket_path)
+        logs = reader.read_logs(container, tail=100000)
+        _cms_guard_cache.update(key=key, reader=log_reader, at=time.monotonic(), logs=logs)
+        return logs
 
 
 def check_cms_strm_guard(
@@ -456,13 +473,7 @@ def check_cms_strm_guard(
             "status": "not_applicable",
             "message": "guard only relevant for self_share_sync",
         }
-    now = time.time()
-    cache = _cms_guard_cache
-    if cache["value"] is not None and now - cache["at"] < max(0.0, float(cache_seconds or 0)):
-        return dict(cache["value"])
-
-    reader = log_reader or _UnixDockerLogReader(socket_path=docker_socket)
-    logs = reader.read_logs(container, tail=100000)
+    logs = _cms_guard_logs(container, docker_socket, log_reader, cache_seconds)
     if not logs:
         result = {
             "ok": True,
@@ -477,8 +488,7 @@ def check_cms_strm_guard(
             "status": "missing",
             "message": "CMS 容器日志未找到 STRM 删除守卫标记；CMS 更新可能导致守卫静默失效",
         }
-    cache.update({"at": now, "value": result})
-    return dict(result)
+    return result
 
 
 def check_cms_direct_strm_guard(
@@ -501,13 +511,7 @@ def check_cms_direct_strm_guard(
             "status": "not_applicable",
             "message": "guard only relevant for self_share_sync",
         }
-    now = time.time()
-    cache = _cms_direct_guard_cache
-    if cache["value"] is not None and now - cache["at"] < max(0.0, float(cache_seconds or 0)):
-        return dict(cache["value"])
-
-    reader = log_reader or _UnixDockerLogReader(socket_path=docker_socket)
-    logs = reader.read_logs(container, tail=100000)
+    logs = _cms_guard_logs(container, docker_socket, log_reader, cache_seconds)
     if not logs:
         result = {
             "ok": True,
@@ -522,8 +526,7 @@ def check_cms_direct_strm_guard(
             "status": "missing",
             "message": "CMS 容器日志未找到直链 STRM 拦截守卫标记；CMS 更新可能导致守卫静默失效",
         }
-    cache.update({"at": now, "value": result})
-    return dict(result)
+    return result
 
 
 def check_cms_os_strm_guard(
@@ -547,13 +550,7 @@ def check_cms_os_strm_guard(
             "status": "not_applicable",
             "message": "guard only relevant for self_share_sync",
         }
-    now = time.time()
-    cache = _cms_os_guard_cache
-    if cache["value"] is not None and now - cache["at"] < max(0.0, float(cache_seconds or 0)):
-        return dict(cache["value"])
-
-    reader = log_reader or _UnixDockerLogReader(socket_path=docker_socket)
-    logs = reader.read_logs(container, tail=100000)
+    logs = _cms_guard_logs(container, docker_socket, log_reader, cache_seconds)
     if not logs:
         result = {
             "ok": True,
@@ -568,14 +565,12 @@ def check_cms_os_strm_guard(
             "status": "missing",
             "message": "CMS 容器日志未找到 STRM 删除兜底守卫标记；CMS 更新可能导致守卫静默失效",
         }
-    cache.update({"at": now, "value": result})
-    return dict(result)
+    return result
 
 
 def _reset_cms_guard_cache() -> None:
-    _cms_guard_cache.update({"at": 0.0, "value": None})
-    _cms_direct_guard_cache.update({"at": 0.0, "value": None})
-    _cms_os_guard_cache.update({"at": 0.0, "value": None})
+    with _cms_guard_lock:
+        _cms_guard_cache.clear()
 
 
 def serialize_health(
@@ -617,6 +612,13 @@ def serialize_health(
         "runner_heartbeat_at": summary.runner_heartbeat_at,
         "runner_heartbeat_stale": summary.runner_heartbeat_stale,
         "runner_state": summary.runner_state,
+        "runner_heartbeat_unhealthy": bool(
+            enabled and (
+                summary.runner_state in {"error", "stopped"}
+                or summary.runner_heartbeat_stale
+                or not summary.runner_heartbeat_at
+            )
+        ),
         "runner_active": summary.runner_active,
         "runner_active_task_id": summary.runner_active_task_id,
         "runner_active_stage": summary.runner_active_stage,
@@ -650,14 +652,7 @@ def serialize_health(
     }
 
 
-def serialize_background_job(background_jobs: Any | None, *, prefix: str = "") -> dict[str, Any] | None:
-    if background_jobs is None:
-        return None
-    snapshots = getattr(background_jobs, "list_snapshots", lambda: ())()
-    matches = [snapshot for snapshot in snapshots if str(getattr(snapshot, "key", "")).startswith(prefix)]
-    if not matches:
-        return None
-    snapshot = max(matches, key=lambda item: float(getattr(item, "queued_at", 0)))
+def _serialize_job_snapshot(snapshot: Any) -> dict[str, Any]:
     return {
         "description": redact_background_text(getattr(snapshot, "description", "")),
         "state": str(getattr(snapshot, "status", "")),
@@ -665,6 +660,27 @@ def serialize_background_job(background_jobs: Any | None, *, prefix: str = "") -
         "finished_at": getattr(snapshot, "finished_at", None),
         "error": redact_background_text(getattr(snapshot, "error", "")),
     }
+
+
+def serialize_background_job(background_jobs: Any | None, *, prefix: str = "") -> dict[str, Any] | None:
+    if background_jobs is None:
+        return None
+    snapshots = getattr(background_jobs, "list_snapshots", lambda: ())()
+    matches = [snapshot for snapshot in snapshots if str(getattr(snapshot, "key", "")).startswith(prefix)]
+    if not matches:
+        return None
+    return _serialize_job_snapshot(max(matches, key=lambda item: float(getattr(item, "queued_at", 0))))
+
+
+def serialize_background_job_status(background_jobs: Any | None, key: str) -> dict[str, Any] | None:
+    if background_jobs is None:
+        return None
+    getter = getattr(background_jobs, "snapshot", None)
+    snapshot = getter(key) if callable(getter) else next(
+        (item for item in getattr(background_jobs, "list_snapshots", lambda: ())() if getattr(item, "key", "") == key),
+        None,
+    )
+    return _serialize_job_snapshot(snapshot) if snapshot is not None else None
 
 
 _LOG_REPAIR_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -757,6 +773,38 @@ def api_log_analysis(
     }
 
 
+def _serialize_hdhive_subscription_row(subscription: Any, items: list[Any]) -> dict[str, Any]:
+    item_rows: list[dict[str, Any]] = []
+    for item in items:
+        if is_dataclass(item) and not isinstance(item, type):
+            item_row = asdict(item)
+            item_row.pop("unlocked_url", None)
+            item_row["last_error"] = _safe_error(item_row.get("last_error"))
+            item_rows.append(item_row)
+    row: dict[str, Any] = (
+        asdict(subscription)
+        if is_dataclass(subscription) and not isinstance(subscription, type)
+        else {"id": getattr(subscription, "id", 0)}
+    )
+    row.pop("source_url", None)
+    row.pop("chat_id", None)
+    row["last_error"] = _safe_error(row.get("last_error"))
+    row["items"] = item_rows
+    try:
+        summary = json.loads(str(row.get("last_summary_json") or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        summary = {}
+    row["last_summary"] = summary if isinstance(summary, dict) else {}
+    diagnosis = diagnose_subscription_check(row["last_summary"], item_rows)
+    row["diagnosis"] = {
+        "conclusion": diagnosis.conclusion,
+        "counts": diagnosis.counts,
+        "reasons": list(diagnosis.reasons),
+    }
+    row["completed"] = str(row.get("status") or "").lower() == "completed"
+    return row
+
+
 def serialize_hdhive(
     service: Any | None,
     scheduler: Any | None = None,
@@ -764,33 +812,24 @@ def serialize_hdhive(
 ) -> dict[str, Any]:
     if service is None:
         return {"enabled": False, "subscriptions": [], "account": None, "schedule": {}, "background_job": None}
-    subscriptions = []
-    for subscription in service.list():
-        item_rows = []
-        for item in service.store.list_items(subscription.id):
-            if is_dataclass(item):
-                item_row = asdict(item)
-                item_row.pop("unlocked_url", None)
-                item_row["last_error"] = _safe_error(item_row.get("last_error"))
-                item_rows.append(item_row)
-        row = asdict(subscription) if is_dataclass(subscription) else {"id": subscription.id}
-        row.pop("source_url", None)
-        row.pop("chat_id", None)
-        row["last_error"] = _safe_error(row.get("last_error"))
-        row["items"] = item_rows
-        try:
-            summary = json.loads(str(row.get("last_summary_json") or "{}"))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            summary = {}
-        row["last_summary"] = summary if isinstance(summary, dict) else {}
-        diagnosis = diagnose_subscription_check(row["last_summary"], item_rows)
-        row["diagnosis"] = {
-            "conclusion": diagnosis.conclusion,
-            "counts": diagnosis.counts,
-            "reasons": list(diagnosis.reasons),
-        }
-        row["completed"] = str(row.get("status") or "").lower() == "completed"
-        subscriptions.append(row)
+    subscriptions = service.list()
+    subscription_ids = [int(subscription.id) for subscription in subscriptions]
+    store = getattr(service, "store", None)
+    list_items = getattr(store, "list_items_by_subscription_ids", None)
+    items_by_id: dict[int, list[Any]] = {}
+    if subscription_ids and callable(list_items):
+        raw_items = list_items(subscription_ids)
+        if isinstance(raw_items, dict):
+            items_by_id = {
+                int(subscription_id): list(items) if isinstance(items, (list, tuple)) else []
+                for subscription_id, items in raw_items.items()
+            }
+    elif store is not None and callable(getattr(store, "list_items", None)):
+        items_by_id = {subscription_id: store.list_items(subscription_id) for subscription_id in subscription_ids}
+    subscriptions = [
+        _serialize_hdhive_subscription_row(subscription, items_by_id.get(int(subscription.id), []))
+        for subscription in subscriptions
+    ]
     account = None
     account_getter = getattr(getattr(service, "proxy", None), "account", None)
     if callable(account_getter):
@@ -825,11 +864,22 @@ def serialize_hdhive(
 def serialize_hdhive_subscription(service: Any | None, subscription_id: int) -> dict[str, Any] | None:
     if service is None:
         return None
-    payload = serialize_hdhive(service)
-    return next(
-        (row for row in payload.get("subscriptions", []) if int(row.get("id") or 0) == int(subscription_id)),
-        None,
+    getter = getattr(getattr(service, "store", None), "get_subscription", None)
+    subscription = getter(int(subscription_id)) if callable(getter) else next(
+        (item for item in service.list() if int(getattr(item, "id", 0)) == int(subscription_id)), None
     )
+    if subscription is None:
+        return None
+    store = getattr(service, "store", None)
+    list_items = getattr(store, "list_items_by_subscription_ids", None)
+    if callable(list_items):
+        raw_items = list_items([int(subscription_id)])
+        items = raw_items.get(int(subscription_id), []) if isinstance(raw_items, dict) else []
+    elif store is not None and callable(getattr(store, "list_items", None)):
+        items = store.list_items(int(subscription_id))
+    else:
+        items = []
+    return _safe_api_value(_serialize_hdhive_subscription_row(subscription, items))
 
 
 def api_response(payload: Any, *, status: int = 200) -> tuple[int, dict[str, str], bytes]:
@@ -849,7 +899,7 @@ def api_tasks(
 ) -> dict[str, Any]:
     capped = max(1, min(int(limit), 500))
     if open_only:
-        tasks = store.list_open_tasks()[:capped]
+        tasks = store.list_open_tasks(limit=capped)
     else:
         tasks = store.list_recent_tasks(limit=capped)
     serialized = [
@@ -1115,28 +1165,22 @@ def api_cms_version(checker: Any | None = None, background_jobs: Any | None = No
     return payload
 
 
-def emby_image_url(base_url: str, item_id: str, *, max_height: int, api_key: str) -> str:
-    """Build a browser-loadable Emby poster URL.
-
-    The api key is only ever interpolated here on the server side; the
-    frontend receives a complete, directly loadable image URL.
-    """
-    base_url = str(base_url or "").rstrip("/")
+def emby_image_url(base_url: str, item_id: str, *, max_height: int, api_key: str = "") -> str:
+    """Return a fixed same-origin proxy path; Emby credentials stay server-side."""
     item_id = str(item_id or "").strip()
-    if not base_url or not item_id:
+    if not base_url or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", item_id) or max_height not in (280, 420):
         return ""
-    return (
-        f"{base_url}/emby/Items/{quote(item_id, safe='')}/Images/Primary"
-        f"?maxHeight={int(max_height)}&apiKey={quote(str(api_key or ''), safe='')}"
-    )
+    return f"/api/v1/emby/images/{item_id}/{max_height}"
 
 
-_emby_dashboard_cache: dict[str, Any] = {"at": 0.0, "value": None}
+_emby_dashboard_cache: dict[str, Any] = {}
 _EMBY_DASHBOARD_CACHE_SECONDS = 60.0
 
 
 def _reset_emby_dashboard_cache() -> None:
-    _emby_dashboard_cache.update({"at": 0.0, "value": None})
+    # A dashboard read already in flight may complete with the old credentials.
+    global _emby_dashboard_cache
+    _emby_dashboard_cache = {}
 
 
 def api_emby_dashboard(emby: Any | None, *, refresh: bool = False) -> dict[str, Any]:
@@ -1144,21 +1188,21 @@ def api_emby_dashboard(emby: Any | None, *, refresh: bool = False) -> dict[str, 
     if emby is None or not getattr(emby, "enabled", False):
         return {"available": False, "reason": "emby_not_configured"}
     now = time.monotonic()
-    cached = _emby_dashboard_cache.get("value")
-    if not refresh and cached is not None and now - float(_emby_dashboard_cache.get("at") or 0) < _EMBY_DASHBOARD_CACHE_SECONDS:
-        return cached
+    cache = _emby_dashboard_cache
+    entry = cache.get("entry")
+    if not refresh and entry is not None and entry[0] is emby and now - entry[1] < _EMBY_DASHBOARD_CACHE_SECONDS:
+        return entry[2]
     try:
         payload = _build_emby_dashboard(emby)
     except Exception as exc:  # noqa: BLE001 - an Emby outage must not 500 the board
-        _reset_emby_dashboard_cache()
+        cache.clear()
         return {"available": False, "reason": "emby_unreachable", "error": _safe_error(str(exc))}
-    _emby_dashboard_cache.update({"at": now, "value": payload})
+    cache["entry"] = (emby, now, payload)
     return payload
 
 
 def _build_emby_dashboard(emby: Any) -> dict[str, Any]:
     base_url = str(getattr(emby, "base_url", "") or "").rstrip("/")
-    api_key = str(getattr(emby, "api_key", "") or "")
     # Counts is the liveness signal: if it fails the Emby server is treated as
     # unreachable and the whole board degrades. Library/recent failures below
     # are per-item and swallowed individually.
@@ -1180,7 +1224,7 @@ def _build_emby_dashboard(emby: Any) -> dict[str, Any]:
                 {
                     "name": str(info.get("name") or ""),
                     "count": int(info.get("count") or 0),
-                    "poster_url": emby_image_url(base_url, item_id, max_height=280, api_key=api_key) if item_id else "",
+                    "poster_url": emby_image_url(base_url, item_id, max_height=280) if item_id else "",
                 }
             )
         stats["library_count"] = len(libraries)
@@ -1202,7 +1246,7 @@ def _build_emby_dashboard(emby: Any) -> dict[str, Any]:
                     "year": int(item.get("ProductionYear") or 0) or None,
                     "rating": float(item.get("CommunityRating") or 0) or None,
                     "genres": genres[:3],
-                    "poster_url": emby_image_url(base_url, item_id, max_height=420, api_key=api_key),
+                    "poster_url": emby_image_url(base_url, item_id, max_height=420),
                 }
             )
     except Exception:  # noqa: BLE001 - recent items are best-effort

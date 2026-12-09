@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,14 +19,28 @@ from app.unified_migration import (  # noqa: E402
     open_intake_gate,
     open_runner_gate,
     report_dict,
+    sqlite_file_paths,
     validate_unified_database,
 )
 
 
+def _check_report_path(report: Path, databases: tuple[Path, ...]) -> None:
+    for database in databases:
+        for candidate in sqlite_file_paths(database):
+            if report.resolve() == candidate or (report.exists() and candidate.exists() and report.samefile(candidate)):
+                raise MigrationError(f"report path collides with a database: {report}")
+    if os.path.lexists(report):
+        raise MigrationError(f"report already exists: {report}")
+    report.parent.mkdir(parents=True, exist_ok=True)
+
+
 def _write_report(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as temporary:
+        json.dump(payload, temporary, ensure_ascii=True, indent=2, sort_keys=True)
+        temporary.write("\n")
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,10 +57,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.tasks and args.submissions and args.output:
+            if args.report:
+                _check_report_path(
+                    Path(args.report).expanduser(),
+                    tuple(Path(value).expanduser() for value in (args.tasks, args.submissions, args.output)),
+                )
             report = migrate_legacy_databases(args.tasks, args.submissions, args.output)
             payload = report_dict(report)
             if args.report:
-                _write_report(Path(args.report), payload)
+                _write_report(Path(args.report).expanduser(), payload)
             print(
                 f"matched={report.matched_submissions} synthetic={report.synthetic_tasks} "
                 f"unmapped={report.unmapped_rows} migration_id={report.migration_id}"
@@ -72,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         parser.print_usage()
         return 2
-    except (MigrationError, OSError, ValueError) as exc:
+    except (MigrationError, OSError, ValueError, sqlite3.Error) as exc:
         print(f"migration failed: {exc}", file=sys.stderr)
         return 2
 

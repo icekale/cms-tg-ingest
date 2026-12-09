@@ -231,6 +231,43 @@ class BackupTests(unittest.TestCase):
             self.assertFalse(old_backup.exists())
             self.assertTrue(unrelated.exists())
 
+    def test_failed_and_missing_sources_keep_last_snapshots_during_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            destination = root / "backups"
+            sources = {name: root / f"{name}.db" for name in ("healthy", "broken", "missing")}
+            for name, path in sources.items():
+                self._make_database(path, name)
+            start = 1_735_689_600.0
+            first = backup_sqlite_databases(sources, destination, now=start)
+            original = dict(zip(sources, map(Path, first.files)))
+            sources["broken"].write_bytes(b"corrupt database")
+            sources["missing"].unlink()
+            later = start + 15 * 86400
+            failed = backup_sqlite_databases({"broken": sources["broken"]}, destination, now=later)
+            self.assertEqual(failed.status, "failed")
+            self.assertTrue(all(path.is_file() for path in original.values()))
+            partial = backup_sqlite_databases(sources, destination, now=later)
+            self.assertEqual(partial.status, "partial")
+            self.assertFalse(original["healthy"].exists())
+            for name in ("missing", "broken"):
+                with closing(sqlite3.connect(original[name])) as snapshot:
+                    self.assertEqual(snapshot.execute("SELECT value FROM values_table").fetchone()[0], name)
+
+    def test_failed_retries_reset_on_scheduler_local_midnight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.db"
+            source.write_bytes(b"corrupt database")
+            store = TaskStore(root / "state.db")
+            scheduler = BackupScheduler(store, [source], root / "backup", run_time="00:00", timezone_name="Asia/Shanghai")
+            # 15:59 UTC is 23:59 local. Calls on both sides of the local midnight share a UTC date.
+            before_midnight = 1_735_689_600.0 + 15 * 3600 + 59 * 60
+            for start in (before_midnight, before_midnight + 60):
+                for second in range(4):
+                    self.assertEqual(scheduler.run_if_due(now=start + second).status, "failed")
+                self.assertIsNone(scheduler.run_if_due(now=start + 5))
+
     def test_scheduler_persists_last_backup_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -45,13 +45,14 @@ async function runAction(action) {
 const washOpen = ref(false)
 const washLoading = ref(false)
 const washUnlocking = ref('')
-const washConfirming = ref(new Set())
+const washConfirming = ref({})
 const wash = ref(null) // { current, candidates }
 
 async function openWash() {
   washOpen.value = true
   washLoading.value = true
   wash.value = null
+  washConfirming.value = {}
   try {
     wash.value = await api.taskWash(route.params.id)
   } catch (err) {
@@ -61,24 +62,42 @@ async function openWash() {
 }
 
 async function washUnlock(candidate) {
-  // 两段式确认：积分消耗超过阈值时，后端返回 requires_confirmation；
-  // 前端先把按钮切换为“确认消耗 N 积分”，再点一次才带 confirmed=true。
-  if (!washConfirming.value.has(candidate.slug) && (candidate.unlock_points ?? 0) > 0) {
-    washConfirming.value = new Set(washConfirming.value).add(candidate.slug)
+  const confirmation = washConfirming.value[candidate.slug]
+  if (!candidate.is_unlocked && candidate.unlock_points == null) {
+    message.info('HDHive 未返回费用；请刷新候选报价后再解锁')
     return
   }
-  washConfirming.value = new Set([...washConfirming.value].filter(s => s !== candidate.slug))
   washUnlocking.value = candidate.slug
   try {
-    const result = (await api.taskWashUnlock(route.params.id, candidate.slug, true)).wash
+    const expected = confirmation?.points ?? (candidate.is_unlocked ? 0 : candidate.unlock_points)
+    const result = (await api.taskWashUnlock(
+      route.params.id,
+      candidate.slug,
+      !!confirmation?.token,
+      expected,
+      confirmation?.token || '',
+    )).wash
     if (result.enqueued) {
-      message.success(`洗版任务已入队：#${result.task_id}，完成入库后将自动清理旧版本`)
+      message.success(`洗版任务已入队：#${result.task_id}，完成入库后将自动清理旧版本 STRM`)
       washOpen.value = false
     } else if (result.requires_confirmation) {
-      washConfirming.value = new Set(washConfirming.value).add(candidate.slug)
-      message.info(`该资源需要 ${result.unlock_points} 积分，请再次点击确认`)
+      if (result.quote_unavailable) {
+        candidate.unlock_points = null
+        delete washConfirming.value[candidate.slug]
+        message.warning('HDHive 当前未返回明确费用；请刷新候选列表后再试')
+      } else {
+        candidate.unlock_points = result.unlock_points
+        washConfirming.value = {
+          ...washConfirming.value,
+          [candidate.slug]: { points: result.unlock_points, token: result.quote_id },
+        }
+        message.info(result.price_changed
+          ? `报价已变为 ${result.unlock_points} 积分，请核对后再次确认`
+          : `本次消耗 ${result.unlock_points} 积分；再次点击才会解锁`)
+      }
     } else {
-      message.warning('解锁成功但入队未确认，请稍后在任务列表查看')
+      delete washConfirming.value[candidate.slug]
+      message.warning('已解锁，但未取得任务 ID。请先检查任务列表，避免重复操作。')
     }
   } catch (err) { message.error(err.message) } finally { washUnlocking.value = '' }
 }
@@ -143,7 +162,8 @@ onMounted(load)
   <n-card v-else>正在加载任务…</n-card>
 
   <n-modal v-model:show="washOpen" preset="card" title="尝试洗版" style="max-width: 760px">
-    <n-text depth="3">当前版本：{{ wash?.current?.label || '未知质量' }}。只列出严格优于当前版本的资源；解锁后自动入队，入库成功会清理旧版本 STRM。</n-text>
+    <n-text depth="3">当前版本：{{ wash?.current?.label || '未知质量' }}。只列出严格优于当前版本的资源；付费项先核对服务端报价，确认后才解锁。入库成功会清理旧版本 STRM。</n-text>
+    <n-button v-if="wash" secondary size="small" style="margin-top: 12px" :loading="washLoading" @click="openWash">刷新资源与报价</n-button>
     <div v-if="washLoading" class="muted" style="margin-top: 14px">正在搜索 HDHive 资源…</div>
     <template v-else-if="wash">
       <div v-if="!(wash.candidates || []).length" class="muted" style="margin-top: 14px">暂无更优质量的资源。</div>
@@ -159,11 +179,11 @@ onMounted(load)
         </div>
         <n-button
           size="small"
-          :type="washConfirming.has(candidate.slug) ? 'warning' : 'primary'"
-          :disabled="!candidate.upgrade_eligible"
+          :type="washConfirming[candidate.slug] ? 'warning' : 'primary'"
+          :disabled="!candidate.upgrade_eligible || (candidate.unlock_points == null && !candidate.is_unlocked)"
           :loading="washUnlocking === candidate.slug"
           @click="washUnlock(candidate)"
-        >{{ washConfirming.has(candidate.slug) ? `确认消耗 ${candidate.unlock_points ?? 0} 积分` : '解锁入库' }}</n-button>
+        >{{ washConfirming[candidate.slug] ? `确认消耗 ${washConfirming[candidate.slug].points} 积分` : candidate.unlock_points == null && !candidate.is_unlocked ? '费用未知' : candidate.unlock_points > 0 && !candidate.is_unlocked ? `申请解锁 · ${candidate.unlock_points} 积分` : '解锁入库' }}</n-button>
       </div>
     </template>
   </n-modal>

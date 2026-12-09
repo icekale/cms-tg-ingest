@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import sqlite3
+import time
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
@@ -522,10 +523,9 @@ def _check_unified_database(env: Mapping[str, str], filesystem: Filesystem) -> C
         return CheckItem("unified_database", False, f"unified database does not exist: {path}")
     try:
         from app.unified_migration import validate_unified_database
-        from app.sqlite_utils import sqlite_quick_check
+        from app.task_health import RUNNER_HEARTBEAT_STALE_SECONDS
 
         result = validate_unified_database(path)
-        sqlite_quick_check(path)
         with closing(_read_only_connection(path)) as connection:
             lease = connection.execute(
                 "SELECT owner, expires_at FROM runner_leases WHERE name = 'task_runner'"
@@ -534,22 +534,30 @@ def _check_unified_database(env: Mapping[str, str], filesystem: Filesystem) -> C
                 "SELECT COUNT(*) FROM task_commands WHERE status = 'pending'"
             ).fetchone()[0]
             heartbeat = connection.execute(
-                "SELECT updated_at FROM runtime_state WHERE key = 'task_runner'"
+                "SELECT value, updated_at FROM runtime_state WHERE key = 'task_runner'"
             ).fetchone()
     except Exception as exc:
         return CheckItem("unified_database", False, f"unified database invalid: {exc}")
     lease_owner = str(lease["owner"]) if lease else "none"
     lease_expires = float(lease["expires_at"] or 0) if lease else 0
     heartbeat_at = float(heartbeat["updated_at"] or 0) if heartbeat else 0
+    runner_state = str(heartbeat["value"] or "") if heartbeat else ""
+    now = time.time()
+    expected = result["write_gate"] in {"runner_open", "open"}
+    healthy = not expected or (
+        lease is not None and bool(lease["owner"]) and lease_expires > now
+        and runner_state == "running" and 0 < heartbeat_at and now - heartbeat_at <= RUNNER_HEARTBEAT_STALE_SECONDS
+    )
     return CheckItem(
         "unified_database",
-        True,
+        healthy,
         (
             f"schema={result['schema_version']} migration_id={result['migration_id']} "
             f"write_gate={result['write_gate']} legacy_import_executable={result['legacy_import_executable']} "
             f"scheduled_runnable={result.get('scheduled_runnable', 0)} "
             f"lease_owner={lease_owner} lease_expires={lease_expires:.0f} "
-            f"runner_heartbeat={heartbeat_at:.0f} pending_commands={int(pending or 0)} integrity=ok"
+            f"runner_state={runner_state or 'unknown'} runner_heartbeat={heartbeat_at:.0f} "
+            f"pending_commands={int(pending or 0)} integrity=ok"
         ),
     )
 

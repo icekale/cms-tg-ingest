@@ -169,11 +169,7 @@ def _enqueue_task_id(item: Any) -> int | None:
 
 
 def is_orphan_enqueued(item: Any) -> bool:
-    if str(_item_value(item, "status") or "") != "enqueued":
-        return False
-    if _enqueue_task_id(item):
-        return False
-    return not str(_item_value(item, "unlocked_url") or "").strip()
+    return _item_value(item, "status") == "enqueued" and _enqueue_task_id(item) is None
 
 
 def diagnose_subscription_check(
@@ -520,14 +516,13 @@ def _is_115_share_url(url: str) -> bool:
 
 
 def _task_id_from_intake_result(value: Any) -> int | None:
-    if isinstance(value, int):
-        return value
     if isinstance(value, dict):
-        candidate = value.get("task_id") or value.get("id")
-        return int(candidate) if str(candidate or "").isdigit() else None
+        value = value.get("task_id") or value.get("id")
     if isinstance(value, (list, tuple)) and value:
         return _task_id_from_intake_result(value[0])
-    return None
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 0 < value <= 2**63 - 1 else None
 
 
 class HdhiveSubscriptionService:
@@ -685,12 +680,11 @@ class HdhiveSubscriptionService:
         current_quality: Any,
         chat_id: str,
         confirmed: bool = False,
+        expected_unlock_points: int | None = None,
+        confirmation_token: str = "",
+        source_task_id: int | None = None,
     ) -> dict[str, Any]:
-        """解锁洗版资源并把分享链接入队为新任务（打 upgrade 标记）。
-
-        再次校验 is_upgrade，不信任客户端传递；积分消耗超过
-        auto_unlock_max_points 且未确认时拒绝。
-        """
+        """免费或已拥有的资源直接入队；付费资源按用户实际确认的最新报价解锁。"""
         from .release_quality import is_upgrade
 
         slug = str(slug or "").strip()
@@ -705,33 +699,40 @@ class HdhiveSubscriptionService:
         quality = resource_release_quality(resource)
         if current_quality is not None and not is_upgrade(current_quality, quality):
             raise ValueError("该资源不优于当前库内版本，已阻止重复洗版")
-        if not resource.is_unlocked:
-            account = self.proxy.account()
-            points = resource.unlock_points or 0
-            if points > self.auto_unlock_max_points and not confirmed:
+        if str(resource.pan_type or "").strip().lower() != "115":
+            raise ValueError("洗版入库仅支持 115 资源")
+        chat_id = str(chat_id or "").strip() or self.default_chat_id
+        points = 0 if resource.is_unlocked else resource.unlock_points
+        if type(points) is not int or points < 0:
+            points = None
+        scope = (chat_id, media_type, str(tmdb_id), str(source_task_id or ""), slug)
+        if points is None:
+            self.store.wash_confirmation(scope, None, "")
+            return {"requires_confirmation": True, "quote_unavailable": True, "unlock_points": None,
+                    "confirmation_token": "", "quality": quality.as_dict() if quality else None}
+        quote_required = points > 0 or bool(confirmation_token) or (
+            type(expected_unlock_points) is int and expected_unlock_points != points
+        )
+        if quote_required:
+            matches_display = type(expected_unlock_points) is int and expected_unlock_points == points
+            token = confirmation_token if confirmed is True and matches_display else ""
+            next_token = self.store.wash_confirmation(scope, points, token)
+            if next_token is not None:
                 return {
                     "requires_confirmation": True,
+                    "price_changed": type(expected_unlock_points) is int and expected_unlock_points != points,
                     "unlock_points": points,
-                    "account_points": account.points,
+                    "confirmation_token": next_token,
                     "quality": quality.as_dict() if quality else None,
                 }
-            results = self.proxy.unlock([slug])
-            unlocked = next((item for item in results if item.slug == slug), None)
-            if unlocked is None or not unlocked.success:
-                message = str(getattr(unlocked, "message", "") or "解锁失败")
-                raise ValueError(f"HDHive 解锁失败：{message}")
-            url = str(unlocked.full_url or "").strip()
-        else:
-            # 已拥有的资源：重新拉取详情拿分享链接需要解锁接口；proxy.unlock
-            # 对已拥有资源通常直接返回链接（already_owned）。
-            results = self.proxy.unlock([slug])
-            unlocked = next((item for item in results if item.slug == slug), None)
-            if unlocked is None or not unlocked.success:
-                raise ValueError("获取已拥有资源的分享链接失败")
-            url = str(unlocked.full_url or "").strip()
+        results = self.proxy.unlock([slug])
+        unlocked = next((item for item in results if item.slug == slug), None)
+        if unlocked is None or not unlocked.success:
+            raise ValueError(f"HDHive 解锁失败：{getattr(unlocked, 'message', '') or '未返回链接'}")
+        url = str(unlocked.full_url or "").strip()
         if not _is_115_share_url(url):
             raise ValueError("解锁结果不是 115 分享链接，无法入库")
-        task_id = _task_id_from_intake_result(self.enqueue_links([url], str(chat_id or "").strip() or self.default_chat_id))
+        task_id = _task_id_from_intake_result(self.enqueue_links([url], chat_id))
         if task_id is None:
             return {"enqueued": False, "quality": quality.as_dict() if quality else None}
         return {
@@ -888,6 +889,8 @@ class HdhiveSubscriptionService:
 
         persisted_items = self.store.list_items(subscription.id)
         for item in persisted_items:
+            if item.status == "unlocked" and item.unlock_state == "enqueuing":
+                self.store.recover_stale_item_enqueue(item.id, stale_after_seconds=300)
             if item.status == "unlocking":
                 self.store.reconcile_stale_unlocking(
                     item.id,
@@ -922,22 +925,26 @@ class HdhiveSubscriptionService:
         enqueued_by_episode = {
             self._stored_episode_keys(item): item
             for item in persisted_items
-            if item.status == "enqueued" and self._stored_episode_keys(item)
+            if item.status == "enqueued" and _enqueue_task_id(item) is not None and self._stored_episode_keys(item)
         }
         for item in persisted_items:
             if item.status == "unlocked" and item.unlocked_url:
                 saved_episode = self._stored_episode_keys(item)
                 terminal_sibling = enqueued_by_episode.get(saved_episode)
                 if terminal_sibling is not None:
-                    self.store.mark_item_enqueued(item.id, terminal_sibling.task_id)
+                    claim = self.store.mark_item_enqueue_started(item.id)
+                    if claim is not None:
+                        self.store.mark_item_enqueued(item.id, terminal_sibling.task_id, enqueue_started_at=claim.enqueue_started_at)
                     continue
                 try:
                     enqueued_item = self._enqueue_saved_item(subscription, item)
+                    if enqueued_item is None:
+                        skipped += 1
+                        continue
                     enqueued += 1
                     if saved_episode:
                         enqueued_by_episode[saved_episode] = enqueued_item
-                except Exception as exc:
-                    self.store.mark_item_intake_failed(item.id, str(exc))
+                except Exception:
                     failed += 1
 
         persisted_by_episode: dict[str, list[HdhiveSubscriptionItem]] = {}
@@ -1070,6 +1077,17 @@ class HdhiveSubscriptionService:
                 pending += 1
                 continue
 
+            if confirmed_item_id == selected_item.id and not selected.is_unlocked and selected.unlock_points is None:
+                self.store.mark_item_pending(selected_item.id, "HDHive 未返回明确费用；费用可用后再确认")
+                pending += 1
+                continue
+            if confirmed_item_id == selected_item.id:
+                previously_shown = existing_by_slug.get(str(selected.slug or ""))
+                if previously_shown is not None and previously_shown.unlock_points != selected.unlock_points:
+                    self.store.mark_item_pending(selected_item.id, "HDHive 费用已变化，请核对最新报价后重新确认")
+                    pending += 1
+                    continue
+
             saved_item = selected_item if selected_item.status == "unlocked" and selected_item.unlocked_url else None
             if saved_item is None:
                 requires_confirmation = not selected.is_unlocked and (
@@ -1148,10 +1166,11 @@ class HdhiveSubscriptionService:
                     continue
 
             try:
-                self._enqueue_saved_item(subscription, saved_item)
-                enqueued += 1
-            except Exception as exc:
-                self.store.mark_item_intake_failed(saved_item.id, str(exc))
+                if self._enqueue_saved_item(subscription, saved_item) is not None:
+                    enqueued += 1
+                else:
+                    skipped += 1
+            except Exception:
                 failed += 1
 
         expected = self._expected_episode_keys(tmdb_details, episode_filter)
@@ -1223,13 +1242,24 @@ class HdhiveSubscriptionService:
         self,
         subscription: HdhiveSubscription,
         item: HdhiveSubscriptionItem,
-    ) -> HdhiveSubscriptionItem:
+    ) -> HdhiveSubscriptionItem | None:
         saved_item = self.store.mark_item_enqueue_started(item.id)
-        intake_result = self.enqueue_links([saved_item.unlocked_url], subscription.chat_id)
-        saved_item = self.store.mark_item_enqueued(
-            saved_item.id,
-            _task_id_from_intake_result(intake_result),
-        )
+        if saved_item is None:
+            return None
+        started_at = saved_item.enqueue_started_at
+        if started_at is None:
+            raise RuntimeError("HDHive 入队租约缺少开始时间")
+        try:
+            intake_result = self.enqueue_links([saved_item.unlocked_url], subscription.chat_id)
+            task_id = _task_id_from_intake_result(intake_result)
+            if task_id is None:
+                raise RuntimeError("入队未返回有效任务 ID")
+            saved_item = self.store.mark_item_enqueued(saved_item.id, task_id, enqueue_started_at=started_at)
+            if saved_item is None:
+                return None  # Another check now owns this intake.
+        except Exception as exc:
+            self.store.mark_item_intake_failed(item.id, str(exc), started_at)
+            raise
         if self.on_item_enqueued is not None:
             try:
                 self.on_item_enqueued(subscription, saved_item)

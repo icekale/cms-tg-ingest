@@ -91,11 +91,16 @@ def probe_invalid_self_shares(
                 task = finder(str(row.get("share_code") or ""), str(row.get("receive_code") or ""))
             enqueue = getattr(task_store, "enqueue_command", None) if task_store is not None else None
             if task is not None and callable(enqueue):
+                task_id = int(getattr(task, "id"))
                 enqueue(
-                    int(task.id),
+                    task_id,
                     "invalidate_share",
-                    {"observed_state": "unavailable"},
-                    idempotency_key=command_key("invalid-share", task.id, share_code, "unavailable"),
+                    {
+                        "observed_state": "unavailable",
+                        "own_share_code": share_code,
+                        "own_share_receive_code": str(row.get("own_share_receive_code") or "").strip(),
+                    },
+                    idempotency_key=command_key("invalid-share", task_id, share_code, row.get("own_share_receive_code") or "", "unavailable"),
                     actor="probe",
                     source="invalid-share",
                 )

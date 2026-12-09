@@ -7,11 +7,14 @@ import { displayTaskTitle } from '../taskView'
 const data = ref(null)
 const error = ref('')
 const loading = ref(false)
+let requestInFlight = false
 const message = useMessage()
 const modeLabels = { shared: '自有分享', direct: '直链', source_shared: '原始分享' }
 async function load({ silent = false } = {}) {
+  if (requestInFlight) return
+  requestInFlight = true
   if (!silent) loading.value = true
-  try { data.value = await api.overview(); error.value = '' } catch (err) { error.value = err.message } finally { if (!silent) loading.value = false }
+  try { data.value = await api.overview(); error.value = '' } catch (err) { error.value = err.message } finally { requestInFlight = false; if (!silent) loading.value = false }
 }
 async function clearHistory() {
   try {

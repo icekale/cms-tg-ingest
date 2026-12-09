@@ -55,10 +55,9 @@ MEMORY_EXTRACT_SYSTEM_PROMPT = (
 
 _SECRET_LINE_RE = re.compile(r"sk-[A-Za-z0-9]{10,}|(?:api[_-]?key|token|password|passwd|cookie|密码|密钥)\s*[:=]", re.I)
 
-# ---- 工具（只读）：助手可实时查任务库，而不是只看静态快照 ----
-# 内置只读文件工具 + 自定义只读查询工具（见 pi-extensions/cms-tools.ts）。
-# 不给 bash/edit/write：助手不能改代码、改库、执行任意命令。
-ASSISTANT_TOOL_NAMES = "task_detail,query_tasks,task_events,system_stats,strm_holes,task_action,library_action"
+# 关闭自动修复时，巡检只启用这些查询工具；手动会话仍使用完整列表。
+ASSISTANT_READONLY_TOOL_NAMES = "task_detail,query_tasks,task_events,system_stats,strm_holes"
+ASSISTANT_TOOL_NAMES = ASSISTANT_READONLY_TOOL_NAMES + ",task_action,library_action"
 TOOL_ENV_PATTERN = re.compile(
     r"^(TG_|CMS_|EMBY_|P115_|OPENAI_|WEB_|HDHIVE_|SELF_SHARE|BACKUP_|DATABASE_PATH|STRM_|HF_|GH_|GITHUB)"
 )
@@ -1051,7 +1050,8 @@ def _build_pi_argv(
     tools: bool | None = None,
     automation: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
-    use_tools = tools_enabled() if tools is None else tools
+    if tools is None or automation:
+        tools = tools is not False and tools_enabled()
     argv = [
         binary,
         "--print",
@@ -1070,9 +1070,10 @@ def _build_pi_argv(
         "--session-dir",
         str(session_dir),
     ]
-    extension_path = resolve_extensions_path() if use_tools else ""
+    extension_path = resolve_extensions_path() if tools else ""
     if extension_path:
-        argv += ["-e", extension_path, "--tools", ASSISTANT_TOOL_NAMES]
+        tool_names = ASSISTANT_READONLY_TOOL_NAMES if automation and not auto_repair_enabled() else ASSISTANT_TOOL_NAMES
+        argv += ["-e", extension_path, "--tools", tool_names]
     else:
         argv.append("--no-tools")
     if session_id:
@@ -1210,6 +1211,7 @@ def run_pi_stream(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         env=env,
         cwd=str(session_dir),
         start_new_session=True,
@@ -1225,6 +1227,17 @@ def run_pi_stream(
         timed_out = True
         _kill_pi(proc)
 
+    stderr_tail = ""
+
+    def drain_stderr() -> None:
+        nonlocal stderr_tail
+        stderr = proc.stderr
+        if stderr is not None:
+            for chunk in iter(lambda: stderr.read(4096), ""):
+                stderr_tail = (stderr_tail + chunk)[-600:]
+
+    stderr_reader = threading.Thread(target=drain_stderr, name="pi-stderr", daemon=True)
+    stderr_reader.start()
     timer = threading.Timer(max(0.05, timeout), on_timeout)
     timer.daemon = True
     timer.start()
@@ -1275,6 +1288,8 @@ def run_pi_stream(
         timer.cancel()
         if returncode == -1 and getattr(proc, "poll", lambda: 0)() is None:
             _kill_pi(proc)
+            proc.wait()
+        stderr_reader.join(timeout=1)
         for stream in (proc.stdout, proc.stderr, proc.stdin):
             try:
                 if stream:
@@ -1282,12 +1297,7 @@ def run_pi_stream(
             except Exception:
                 pass
     if returncode != 0:
-        stderr_tail = ""
-        try:
-            stderr_tail = (proc.stderr.read() if proc.stderr else "")[-600:].strip()
-        except Exception:
-            pass
-        raise AssistantError(f"pi 退出码 {returncode}: {stderr_tail or '无输出'}")
+        raise AssistantError(f"pi 退出码 {returncode}: {stderr_tail.strip() or '无输出'}")
     if not latest:
         raise AssistantError("pi 未返回可解析的回复")
     return {"reply": latest, "session_id": session_id or "", "_usage": usage}

@@ -911,6 +911,28 @@ class TaskStoreTests(unittest.TestCase):
             self.assertEqual(updated.current_stage, TaskStage.RECEIVED)
             self.assertEqual(updated.metadata["retry_stage"], TaskStage.RECEIVED.value)
 
+    def test_strm_mode_request_preserves_an_active_claim_before_stage_lock(self):
+        from app.web import WebApp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TaskStore(Path(tmp) / "tasks.db")
+            task = store.upsert_task("active-mode", "", "https://115cdn.com/s/active-mode", strm_mode="shared")
+            store.enqueue_task(task.id, TaskStage.RECEIVED, next_run_at=0)
+            claimed = store.claim_next_runnable("mode-worker")
+            self.assertEqual((claimed.id, claimed.current_stage), (task.id, TaskStage.RECEIVED))
+            self.assertTrue(claimed.claim_token)
+
+            status, _, body = WebApp(store).handle_request(
+                "POST", f"/api/v1/tasks/{task.id}/strm-mode", {"Content-Type": "application/json"}, b'{"mode":"direct"}'
+            )
+
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(body)["code"], "strm_mode_locked")
+            unchanged = store.find_task(task.id)
+            self.assertEqual(unchanged.metadata["strm_mode"], "shared")
+            self.assertEqual((unchanged.claimed_by, unchanged.claim_token, unchanged.updated_at),
+                             (claimed.claimed_by, claimed.claim_token, claimed.updated_at))
+
     def test_explicit_mode_does_not_backfill_active_legacy_task(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = TaskStore(Path(tmp) / "tasks.db")

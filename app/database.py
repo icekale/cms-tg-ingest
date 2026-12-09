@@ -4,7 +4,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from .sqlite_utils import sqlite_connection, sqlite_foreign_key_check, sqlite_quick_check
 
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS task_media (
     recognition_json TEXT NOT NULL DEFAULT '{}',
     poster_path TEXT NOT NULL DEFAULT '',
     backdrop_path TEXT NOT NULL DEFAULT '',
+    cms_submission_status TEXT NOT NULL DEFAULT '',
     release_date TEXT NOT NULL DEFAULT '',
     genres_json TEXT NOT NULL DEFAULT '[]'
 );
@@ -92,6 +93,8 @@ CREATE TABLE IF NOT EXISTS task_shares (
     validation_status TEXT NOT NULL DEFAULT '',
     validation_error TEXT NOT NULL DEFAULT '',
     share_sync_status TEXT NOT NULL DEFAULT '',
+    workflow_phase TEXT NOT NULL DEFAULT '',
+    restore_sync_claimed_at REAL NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS task_moves (
@@ -373,6 +376,36 @@ class Database:
                         (SCHEMA_VERSION, SCHEMA_VERSION, SCHEMA_VERSION),
                     )
             task_columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")} if ("tasks" in tables or created) else set()
+            media_columns = {row[1] for row in connection.execute("PRAGMA table_info(task_media)")} if ("task_media" in tables or created) else set()
+            if "cms_submission_status" not in media_columns and "task_media" in tables:
+                connection.execute("ALTER TABLE task_media ADD COLUMN cms_submission_status TEXT NOT NULL DEFAULT ''")
+            share_columns = {row[1] for row in connection.execute("PRAGMA table_info(task_shares)")} if ("task_shares" in tables or created) else set()
+            if "workflow_phase" not in share_columns and "task_shares" in tables:
+                connection.execute("ALTER TABLE task_shares ADD COLUMN workflow_phase TEXT NOT NULL DEFAULT ''")
+            if "restore_sync_claimed_at" not in share_columns and "task_shares" in tables:
+                connection.execute("ALTER TABLE task_shares ADD COLUMN restore_sync_claimed_at REAL NOT NULL DEFAULT 0")
+                if "tasks" in tables:
+                    connection.execute(
+                        "UPDATE task_shares SET restore_sync_claimed_at = COALESCE((SELECT updated_at FROM tasks WHERE tasks.id = task_shares.task_id), 0) "
+                        "WHERE lower(share_sync_status) = 'restore_submitted' AND restore_sync_claimed_at = 0"
+                    )
+            if {"runtime_state", "legacy_submission_map"} <= tables and {"metadata_json", "submission_id"} <= task_columns:
+                marker = "legacy_submission_id_task_id_normalized_v1"
+                changed = connection.execute(
+                    "INSERT OR IGNORE INTO runtime_state (key, value, updated_at) "
+                    "SELECT ?, '1', ? WHERE EXISTS (SELECT 1 FROM legacy_submission_map)",
+                    (marker, time.time()),
+                )
+                if changed.rowcount:
+                    # Only mapped tasks own a historical submission. Preserve every other metadata key.
+                    connection.execute(
+                        """
+                        UPDATE tasks SET metadata_json = json_set(metadata_json, '$.submission_id', id),
+                            submission_id = CASE WHEN submission_id IS NOT NULL THEN id END
+                        WHERE id IN (SELECT task_id FROM legacy_submission_map)
+                            AND (json_extract(metadata_json, '$.submission_id') IS NOT id OR submission_id != id)
+                        """
+                    )
             if {"source_type", "archived_at"} <= task_columns:
                 connection.execute("DROP INDEX IF EXISTS idx_tasks_share_identity")
                 connection.execute(

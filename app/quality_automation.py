@@ -11,9 +11,10 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .clients.p115 import share_availability
+from .clients.p115 import P115ShareUnavailableError, share_availability
 from .config import DEFAULT_OWN_SHARE_RECEIVE_CODE, Config, MoveConfig, is_relative_to, is_under_any_root, safe_resolve
 from .media.strm import UnsafeMediaPathError, iter_strm_files
 from .models import TaskSnapshot, TaskStage, TaskStatus
@@ -22,6 +23,7 @@ from .quality_rules import (
     QUALITY_RULE_VERSION,
     QualityRuleEngine,
     QualityRuleMatch,
+    is_path_within_allowed_roots,
     quality_attempt_count,
     risk_cooldown_is_active,
     rule_config,
@@ -34,7 +36,25 @@ from .task_store import TaskStore, command_key, reprocess_stage_for
 
 LOG = logging.getLogger("cms-tg-ingest")
 
-_STRM_SHARE_MARKER_RE = re.compile(r"/s/([A-Za-z0-9]+)_([A-Za-z0-9]*)_")
+_STRM_SHARE_MARKER_RE = re.compile(r"/s/([A-Za-z0-9-]+)_([A-Za-z0-9-]*)_.+")
+
+
+def _playback_path(line: str) -> str:
+    try:
+        url = urlsplit(line)
+    except ValueError:
+        return ""
+    if url.scheme in {"http", "https"} and url.netloc or (line.startswith("/") and not url.netloc):
+        return url.path
+    return ""
+
+
+def _direct_playback_url(text: str) -> str:
+    url = text.strip()
+    if len(url.splitlines()) != 1 or not url.startswith(("http://", "https://")):
+        return ""
+    path = _playback_path(url)
+    return url if path.count("/d/") == 1 and "/s/" not in path and not path.endswith("/d/") else ""
 
 
 def _quality_plan_title(task: TaskSnapshot) -> str:
@@ -529,8 +549,15 @@ class QualityAutomation:
             ]
             cached_issues: list[QualityIssue] = []
             fresh_tasks: list[TaskSnapshot] = []
+            fingerprints: dict[str, tuple[int, int, float] | None] = {}
             for task in scan_tasks:
-                fingerprint = self._directory_fingerprint(str(task.metadata.get("dest_path") or ""))
+                dest = str(task.metadata.get("dest_path") or "").strip()
+                if dest not in fingerprints:
+                    fingerprints[dest] = (
+                        self._directory_fingerprint(dest)
+                        if dest and self._path_allowed(dest) else None
+                    )
+                fingerprint = fingerprints[dest]
                 cache = self._load_scan_cache(task) if fingerprint is not None else None
                 if cache is not None and cache.get("fingerprint") == list(fingerprint):
                     for item in cache.get("issues") or []:
@@ -554,7 +581,7 @@ class QualityAutomation:
             )
             issues.extend(cached_issues)
             for task in fresh_tasks:
-                fingerprint = self._directory_fingerprint(str(task.metadata.get("dest_path") or ""))
+                fingerprint = fingerprints[str(task.metadata.get("dest_path") or "").strip()]
                 if fingerprint is not None:
                     self._store_scan_cache(
                         task,
@@ -691,7 +718,7 @@ class QualityAutomation:
         )
         # Surface confirmed-dead direct links from stored probe results without
         # any external call (probe happens during scheduled runs only).
-        dead_map = self._dead_direct_paths(task)
+        dead_map = self._dead_direct_paths(task, now=current_time)
         if dead_map:
             upgraded: list[QualityIssue] = []
             for issue in issue_list:
@@ -1042,16 +1069,19 @@ class QualityAutomation:
         current task's own receive code.
         """
         pairs: list[tuple[str, str]] = []
-        for match in _STRM_SHARE_MARKER_RE.finditer(text):
-            code = match.group(1)
-            receive = match.group(2)
-            if code and (code, receive) not in pairs:
-                pairs.append((code, receive))
+        for line in text.strip().splitlines():
+            path = _playback_path(line.strip())
+            match = _STRM_SHARE_MARKER_RE.search(path)
+            if not match or path.count("/s/") != 1 or "/d/" in path:
+                return ()
+            identity = (match.group(1), match.group(2))
+            if identity not in pairs:
+                pairs.append(identity)
         return tuple(pairs)
 
     _DEAD_DIRECT_PROBE_COOLDOWN_SECONDS = 24 * 60 * 60
 
-    def _dead_direct_paths(self, task: TaskSnapshot) -> dict[str, float]:
+    def _dead_direct_paths(self, task: TaskSnapshot, *, now: float | None = None) -> dict[str, float]:
         """Confirmed-dead direct-link strm paths (path -> probed_at) from metadata."""
         raw = task.metadata.get("quality_dead_direct") or {}
         if isinstance(raw, str):
@@ -1062,9 +1092,12 @@ class QualityAutomation:
         if not isinstance(raw, dict):
             return {}
         result: dict[str, float] = {}
+        current_time = time.time() if now is None else now
         for path, probed_at in raw.items():
             try:
-                result[str(path)] = float(probed_at)
+                checked = float(probed_at)
+                if 0 <= current_time - checked <= self._DEAD_DIRECT_PROBE_COOLDOWN_SECONDS:
+                    result[str(path)] = checked
             except (TypeError, ValueError):
                 continue
         return result
@@ -1078,70 +1111,37 @@ class QualityAutomation:
     ) -> list[QualityIssue]:
         """Confirm /d/ direct links against the CMS playback probe.
 
-        direct_strm issues whose file URL responds 200/206 stay as-is; files
-        that fail the probe (or raise) are re-tagged as dead_direct_link and
-        remembered in task metadata (24h cooldown) so the web descriptor does
-        not need external calls. Never raises; probe failures degrade to
-        "unknown" (issue unchanged).
+        Published negatives expire after 24 hours. Each new observation
+        replaces the previous result for the same path.
         """
         if self.strm_url_probe is None:
             return issues
         current_time = time.time() if now is None else float(now)
-        direct = [issue for issue in issues if issue.code == "direct_strm" and str(issue.detail).strip()]
-        if not direct:
-            return issues
-        dead_map = self._dead_direct_paths(task)
-        changed = False
+        fresh = self._dead_direct_paths(task, now=current_time)
+        dead_paths = dict(fresh)
         output: list[QualityIssue] = []
-        dead_paths: dict[str, float] = {}
         for issue in issues:
-            if issue.code != "direct_strm":
-                output.append(issue)
-                continue
             path = str(issue.detail).strip()
-            if not path:
+            if issue.code != "direct_strm" or not path:
                 output.append(issue)
                 continue
-            if path in dead_map and current_time - dead_map[path] <= self._DEAD_DIRECT_PROBE_COOLDOWN_SECONDS:
-                output.append(
-                    QualityIssue("dead_direct_link", "直链 STRM 已确认失效", issue.detail, issue.task_id, issue.title)
-                )
-                continue
-            if path in dead_map and current_time - dead_map[path] > self._DEAD_DIRECT_PROBE_COOLDOWN_SECONDS:
-                # Stale probe result: re-check below.
-                pass
+            dead_paths.pop(path, None)
             try:
-                url = Path(path).read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                output.append(issue)
-                continue
-            if not url.startswith("http"):
-                output.append(issue)
-                continue
-            try:
-                alive = bool(self.strm_url_probe(url))
+                url = _direct_playback_url(Path(path).read_text(encoding="utf-8", errors="replace"))
+                if url and self.strm_url_probe(url) is False:
+                    dead_paths[path] = current_time
             except Exception:
                 LOG.debug("Direct strm probe failed path=%s", path, exc_info=True)
-                alive = True  # unknown -> keep the plain direct_strm marker
-            if alive:
-                # A live direct link is NOT dead; do not record it in the
-                # confirmed-dead map, otherwise the 24h cooldown would re-tag
-                # the alive file as dead and allow its strm to be deleted.
-                output.append(issue)
+            if path in dead_paths:
+                output.append(QualityIssue("dead_direct_link", "直链 STRM 已确认失效", issue.detail, issue.task_id, issue.title))
             else:
-                changed = True
-                dead_paths[path] = current_time
-                output.append(
-                    QualityIssue("dead_direct_link", "直链 STRM 已确认失效", issue.detail, issue.task_id, issue.title)
-                )
-        if changed:
-            merged = dict(dead_map)
-            merged.update(dead_paths)
+                output.append(issue)
+        if dead_paths != fresh:
             try:
                 self.store.update_quality_state(
                     task.id,
                     task.updated_at,
-                    {"quality_dead_direct": json.dumps(merged, ensure_ascii=False, sort_keys=True)},
+                    {"quality_dead_direct": json.dumps(dead_paths, ensure_ascii=False, sort_keys=True)},
                     "直链 STRM 探测完成",
                     "quality-auto",
                     rule_id=str(task.metadata.get("quality_rule_id") or "") or None,
@@ -1160,6 +1160,8 @@ class QualityAutomation:
             return "unknown"
         try:
             state = self.share_inspector(str(share_code), str(receive_code))
+        except P115ShareUnavailableError:
+            return "invalid"
         except Exception:
             LOG.debug("Share liveness probe failed code=%s", share_code, exc_info=True)
             return "unknown"
@@ -1169,6 +1171,24 @@ class QualityAutomation:
         # share_availability), so an alive share is never deleted or marked
         # invalid on that flag alone.
         return share_availability(state.get("share_state"), state.get("have_vio_file"))
+
+    def _cleanup_share_state(
+        self, pairs: tuple[tuple[str, str], ...], default_receive: str,
+        cache: dict[tuple[str, str], str], *, check_limit: int | None = None,
+    ) -> str:
+        """A file is dead only if every embedded share is confirmed dead."""
+        state = "invalid"
+        for code, receive in pairs:
+            identity = (code, receive or default_receive)
+            if identity not in cache:
+                if check_limit is not None and len(cache) >= check_limit:
+                    return "unknown"
+                cache[identity] = self._share_alive_state(*identity)
+            if cache[identity] == "unknown":
+                return "unknown"
+            if cache[identity] == "valid":
+                state = "valid"
+        return state if pairs else "unknown"
 
     def stale_strm_candidates(
         self,
@@ -1188,20 +1208,21 @@ class QualityAutomation:
         if not dest_value:
             return []
         dest = safe_resolve(Path(dest_value))
-        if not is_under_any_root(dest, self.allowed_roots) or not dest.is_dir():
+        if not self._path_allowed(str(dest)) or not dest.is_dir():
             return []
         own_code = str(task.metadata.get("own_share_code") or "").strip()
         receive_code = str(task.metadata.get("own_share_receive_code") or DEFAULT_OWN_SHARE_RECEIVE_CODE).strip() or DEFAULT_OWN_SHARE_RECEIVE_CODE
         live_codes = self.store.list_live_share_codes()
         dead_direct = self._dead_direct_paths(task)
         candidates: list[dict[str, object]] = []
-        share_states: dict[str, str] = {}
-        checked_codes: list[str] = []
+        share_states: dict[tuple[str, str], str] = {}
         try:
             strm_files = sorted(iter_strm_files(dest, allowed_roots=self.allowed_roots, skip_outside_links=True))
         except UnsafeMediaPathError:
             return []
         for path in strm_files:
+            if path.is_symlink():
+                continue
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -1209,7 +1230,7 @@ class QualityAutomation:
             if "/d/" in text:
                 # Direct links are cleaned only when the playback probe already
                 # confirmed them dead (recorded during scheduled runs).
-                if str(path) in dead_direct:
+                if str(path) in dead_direct and _direct_playback_url(text):
                     candidates.append(
                         {
                             "path": str(path),
@@ -1219,37 +1240,20 @@ class QualityAutomation:
                         }
                     )
                 continue
-            codes = [code for code, _receive in self._extract_strm_share_codes(text) if code and code != own_code]
-            if not codes:
+            pairs = self._extract_strm_share_codes(text)
+            if not pairs or any(code == own_code or code in live_codes for code, _ in pairs):
                 continue
-            dead = [code for code in codes if code not in live_codes]
-            if not dead:
-                continue
-            candidate: dict[str, object] = {
-                "path": str(path),
-                "share_code": dead[0],
-                "reason": "no_live_task_references_share",
-                "share_state": "unknown",
-            }
+            state = "unknown"
             if check_shares:
-                # Probe each dead share with the receive code embedded in this
-                # strm file (its own password), not the current task's.
-                code_receive = {
-                    code: receive
-                    for code, receive in self._extract_strm_share_codes(text)
-                    if code and code != own_code
+                state = self._cleanup_share_state(pairs, receive_code, share_states, check_limit=self.MAX_SHARE_CHECKS)
+            candidates.append(
+                {
+                    "path": str(path),
+                    "share_code": pairs[0][0],
+                    "reason": "no_live_task_references_share",
+                    "share_state": state,
                 }
-                code = dead[0]
-                if code not in share_states:
-                    if len(checked_codes) < self.MAX_SHARE_CHECKS:
-                        share_states[code] = self._share_alive_state(
-                            code, code_receive.get(code) or receive_code
-                        )
-                        checked_codes.append(code)
-                    else:
-                        share_states[code] = "unknown"
-                candidate["share_state"] = share_states[code]
-            candidates.append(candidate)
+            )
         return candidates
 
     def cleanup_stale_strm(
@@ -1285,7 +1289,7 @@ class QualityAutomation:
         dead_direct = self._dead_direct_paths(task)
         removed: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
-        checked_states: dict[str, str] = {}
+        checked_states: dict[tuple[str, str], str] = {}
         for raw_path in requested:
             try:
                 path = safe_resolve(Path(raw_path))
@@ -1303,56 +1307,36 @@ class QualityAutomation:
             except OSError:
                 skipped.append({"path": str(path), "reason": "unreadable"})
                 continue
-            is_dead_direct = str(path) in dead_direct and "/d/" in text
+            direct_url = _direct_playback_url(text)
+            is_dead_direct = str(path) in dead_direct and bool(direct_url)
             if "/d/" in text and not is_dead_direct:
                 skipped.append({"path": str(path), "reason": "became_direct"})
                 continue
-            codes = [code for code, _receive in self._extract_strm_share_codes(text) if code and code != own_code]
-            if not is_dead_direct and (not codes or all(code in live_codes for code in codes)):
+            pairs = self._extract_strm_share_codes(text)
+            if is_dead_direct:
+                # A path may have been reused or the service may have recovered.
+                try:
+                    confirmed_dead = self.strm_url_probe is not None and self.strm_url_probe(direct_url) is False
+                except Exception:
+                    confirmed_dead = False
+                if not confirmed_dead:
+                    skipped.append({"path": str(path), "reason": "direct_not_confirmed"})
+                    continue
+            elif not pairs or any(code == own_code or code in live_codes for code, _ in pairs):
                 skipped.append({"path": str(path), "reason": "share_became_live"})
                 continue
-            # A share that is still alive on 115 is protected by default: deleting
-            # its strm breaks playback (the #368 lesson). The caller must opt in
-            # with allow_alive to remove such files. Confirmed-dead direct links
-            # are never protected (they are already verified dead).
-            if (
-                not allow_alive
-                and not is_dead_direct
-                and self.share_inspector is not None
-            ):
-                # Probe each share with the receive code embedded in this strm
-                # file, not the current task's own receive code.
-                code_receive = {
-                    code: receive
-                    for code, receive in self._extract_strm_share_codes(text)
-                    if code and code != own_code
-                }
-                alive_code = None
-                for code in codes:
-                    if code in live_codes:
-                        continue
-                    if code not in checked_states:
-                        checked_states[code] = self._share_alive_state(
-                            code, code_receive.get(code) or receive_code
-                        )
-                    if checked_states[code] == "valid":
-                        alive_code = code
-                        break
-                if alive_code is not None:
-                    skipped.append(
-                        {
-                            "path": str(path),
-                            "reason": "share_still_alive",
-                            "share_code": alive_code,
-                            "share_state": "valid",
-                        }
-                    )
+            else:
+                state = self._cleanup_share_state(pairs, receive_code, checked_states)
+                if state == "unknown" or (state == "valid" and allow_alive is not True):
+                    reason = "share_still_alive" if state == "valid" else "share_state_unknown"
+                    skipped.append({"path": str(path), "reason": reason, "share_code": pairs[0][0], "share_state": state})
                     continue
+            share_code = pairs[0][0] if pairs else ""
             digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
             operation_key = f"quality-strm-cleanup-{digest}-{time.monotonic_ns():x}"
             request: dict[str, object] = {
                 "path": str(path),
-                "share_code": codes[0] if codes else "",
+                "share_code": share_code,
                 "dry_run": False,
                 # Content snapshot so a deletion can be rolled back exactly, even
                 # if the referenced share is gone later. strm files are plain
@@ -1360,18 +1344,23 @@ class QualityAutomation:
                 # the task history, so this stays bounded.
                 "content": text,
             }
-            operation = self.store.prepare_operation(task.id, operation_key, "quality_strm_cleanup", request)
-            started = self.store.start_operation(task.id, operation_key) if operation is not None else None
+            self.store.prepare_operation(task.id, operation_key, "quality_strm_cleanup", request)
+            if self.store.start_operation(task.id, operation_key) is None:
+                skipped.append({"path": str(path), "reason": "operation_not_started"})
+                continue
             try:
+                # A parent directory or the file may have changed while probing.
+                if safe_resolve(path) != path or path.read_text(encoding="utf-8", errors="replace") != text:
+                    self.store.mark_operation_failed(task.id, operation_key, "file changed during probe")
+                    skipped.append({"path": str(path), "reason": "path_changed"})
+                    continue
                 path.unlink()
             except OSError as exc:
-                if started is not None:
-                    self.store.mark_operation_failed(task.id, operation_key, error=str(exc))
+                self.store.mark_operation_failed(task.id, operation_key, str(exc))
                 skipped.append({"path": str(path), "reason": "unlink_failed", "error": str(exc)[:160]})
                 continue
-            if started is not None:
-                self.store.complete_operation(task.id, operation_key, result={"removed": True})
-            removed.append({"path": str(path), "share_code": codes[0] if codes else ""})
+            self.store.complete_operation(task.id, operation_key, result={"removed": True})
+            removed.append({"path": str(path), "share_code": share_code})
         resumed = False
         if removed:
             try:
@@ -1383,19 +1372,18 @@ class QualityAutomation:
                 )
             except Exception:
                 LOG.debug("Stale-STRM cleanup rescan failed task_id=%s", task.id, exc_info=True)
-                issues = []
+                issues = None
             state = self.store.quality_state(task.id)
             manual_status = str(state.get("quality_manual_status") or "").strip().lower()
             rule_id = str(state.get("quality_rule_id") or "").strip() or None
-            if not issues and manual_status == "manual_required":
+            if issues == [] and manual_status == "manual_required":
                 try:
-                    self.store.resume_quality(
+                    resumed = self.store.resume_quality(
                         task.id,
                         actor,
                         rule_id=rule_id,
                         expected_updated_at=task.updated_at,
-                    )
-                    resumed = True
+                    ) is not None
                 except Exception:
                     LOG.debug("Failed to auto-resume quality after stale strm cleanup task_id=%s", task.id, exc_info=True)
         return {
@@ -1663,6 +1651,8 @@ class QualityAutomation:
 
     @staticmethod
     def _directory_fingerprint(path: str | Path) -> tuple[int, int, float] | None:
+        if not str(path or "").strip():
+            return None
         try:
             destination = Path(path)
         except (TypeError, ValueError):
@@ -1681,7 +1671,7 @@ class QualityAutomation:
                     if not name.lower().endswith(".strm"):
                         continue
                     child = base_path / name
-                    if not child.is_file():
+                    if child.is_symlink() or not child.is_file():
                         continue
                     file_count += 1
                     try:
@@ -1960,46 +1950,58 @@ class QualityAutomation:
         enqueue = getattr(self.store, "enqueue_command", None)
         if not callable(enqueue):
             return replace(plan, execution_status="skipped", reason="commands_unavailable")
-        enqueue(
-            int(task.id),
-            "quality_repair",
-            {
-                "action": plan.action,
-                "rule_id": plan.rule_id,
-                "rule_version": str(plan.rule_version or QUALITY_RULE_VERSION),
-                "target_stage": str(plan.target_stage or ""),
-                "message": {
-                    "requeue": "自动复检：目标 STRM/媒体目录已恢复，重新入队",
-                    "restore": "自动巡检已排队：restore",
-                }.get(plan.action, "自动巡检已排队"),
-            },
-            idempotency_key=command_key(
-                "quality",
-                task.id,
-                plan.rule_id,
-                plan.rule_version or QUALITY_RULE_VERSION,
-                plan.action,
-            ),
-            actor="quality",
-            source="quality-automation",
-        )
-        if plan.action == "reprocess":
-            attempts = quality_attempt_count(task) + 1
-            self.store.record_event(
+        # Reserve the queue slot and record its attempt in the same writer transaction.
+        with self.store._shared_transaction():
+            current = self.store.find_task(task.id)
+            if current is None or current.archived_at:
+                return replace(plan, execution_status="skipped", reason="task_missing")
+            if plan.action == "reprocess" and current.metadata.get("quality_repair_queued"):
+                return replace(plan, execution_status="queued", reason="already_queued")
+            if current.updated_at != task.updated_at or current.claimed_by:
+                return replace(plan, execution_status="skipped", reason="task_changed")
+            enqueue(
                 int(task.id),
-                task.current_stage,
-                task.status,
-                "自动巡检已排队",
-                metadata_patch={
-                    "quality_repair_queued": True,
-                    "quality_repair_attempts": attempts,
-                    "quality_last_run_id": str(run_id),
-                    "quality_last_actor": "quality-auto",
-                    "quality_rule_id": plan.rule_id,
-                    "quality_rule_version": str(plan.rule_version or QUALITY_RULE_VERSION),
+                "quality_repair",
+                {
+                    "action": plan.action,
+                    "rule_id": plan.rule_id,
+                    "rule_version": str(plan.rule_version or QUALITY_RULE_VERSION),
+                    "target_stage": str(plan.target_stage or ""),
+                    "message": {
+                        "requeue": "自动复检：目标 STRM/媒体目录已恢复，重新入队",
+                        "restore": "自动巡检已排队：restore",
+                    }.get(plan.action, "自动巡检已排队"),
                 },
+                idempotency_key=command_key(
+                    "quality",
+                    task.id,
+                    plan.rule_id,
+                    plan.rule_version or QUALITY_RULE_VERSION,
+                    plan.action,
+                    task.metadata.get("operation_generation", 0),
+                    task.metadata.get("update_requested_run", 0),
+                    task.metadata.get("quality_auto_recheck_count", 0) if plan.action == "requeue" else quality_attempt_count(task),
+                ),
+                actor="quality",
+                source="quality-automation",
             )
-        return replace(plan, execution_status="queued")
+            if plan.action == "reprocess":
+                attempts = quality_attempt_count(task) + 1
+                self.store.record_event(
+                    int(task.id),
+                    task.current_stage,
+                    task.status,
+                    "自动巡检已排队",
+                    metadata_patch={
+                        "quality_repair_queued": True,
+                        "quality_repair_attempts": attempts,
+                        "quality_last_run_id": str(run_id),
+                        "quality_last_actor": "quality-auto",
+                        "quality_rule_id": plan.rule_id,
+                        "quality_rule_version": str(plan.rule_version or QUALITY_RULE_VERSION),
+                    },
+                )
+            return replace(plan, execution_status="queued")
 
     def execute_plan(self, plan: QualityRepairPlan, run_id: str) -> QualityRepairPlan:
         """Atomically reserve a task before handing repair work to an adapter."""
@@ -2238,10 +2240,7 @@ class QualityAutomation:
         return True
 
     def _path_allowed(self, value: str) -> bool:
-        try:
-            return is_under_any_root(Path(value), list(self.allowed_roots))
-        except (OSError, RuntimeError, TypeError, ValueError):
-            return False
+        return is_path_within_allowed_roots(value, self.allowed_roots)
 
     @staticmethod
     def _skip_plan(

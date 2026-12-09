@@ -371,6 +371,17 @@ class CmsPlaybackProbeTests(unittest.TestCase):
         with patch("app.clients.cms.urllib.request.urlopen", side_effect=fake_urlopen):
             self.assertTrue(self._client().probe_strm_url("http://cms/s/code_1212_file.mkv?/episode.mkv"))
 
+    def test_probe_only_marks_missing_and_gone_responses_dead(self):
+        for status in (404, 410, 403, 503):
+            with self.subTest(status=status):
+                error = urllib.error.HTTPError("http://cms/d/id", status, "error", {}, io.BytesIO(b""))
+                with patch("app.clients.cms.urllib.request.urlopen", side_effect=error):
+                    if status in {404, 410}:
+                        self.assertIs(self._client().probe_strm_url("http://cms/d/id"), False)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError):
+                            self._client().probe_strm_url("http://cms/d/id")
+
     def test_probe_classifies_cms_share_resolution_failure(self):
         def fake_urlopen(request, timeout):
             raise urllib.error.HTTPError(

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -57,12 +58,10 @@ def _iso_timestamp(value: float) -> str:
 
 
 def _retire_old_backups(destination: Path, stems: set[str], cutoff: float) -> None:
-    # Retire every backup older than the cutoff, including stems whose source
-    # no longer exists in the current run (a deleted/renamed source DB would
-    # otherwise leave its backups behind forever).
+    # Only a verified replacement makes older snapshots of that same source expendable.
     for path in destination.glob("*.db"):
-        match = _BACKUP_NAME_RE.match(path.name)
-        if not match:
+        match = _BACKUP_NAME_RE.fullmatch(path.name)
+        if not match or match.group("stem") not in stems:
             continue
         try:
             created_at = datetime.strptime(match.group("timestamp"), "%Y%m%dT%H%M%SZ").replace(
@@ -158,26 +157,24 @@ def backup_sqlite_databases(
         if not source.is_file():
             skipped.append(source_text)
             continue
-        generated_stems.add(logical_name)
         target = destination_path / f"{logical_name}-{timestamp}.db"
-        temporary = destination_path / f".{logical_name}-{timestamp}.db.tmp"
         try:
-            with sqlite_connection(source) as source_connection, sqlite_connection(temporary) as target_connection:
-                source_connection.backup(target_connection)
-            sqlite_quick_check(temporary)
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, target)
-            os.chmod(target, 0o600)
+            with tempfile.TemporaryDirectory(prefix=".backup-", dir=destination_path) as staging:
+                temporary = Path(staging) / "snapshot.db"
+                source_uri = f"{source.resolve().as_uri()}?mode=ro"
+                with sqlite_connection(source_uri, uri=True, read_only=True) as source_connection, sqlite_connection(temporary) as target_connection:
+                    source_connection.backup(target_connection)
+                sqlite_quick_check(temporary)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, target)
             files.append(str(target))
+            generated_stems.add(logical_name)
         except (OSError, sqlite3.Error) as exc:
             errors.append(f"{source_text}: {exc}")
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
 
     retention = max(1, int(retention_days))
-    _retire_old_backups(destination_path, generated_stems, started - retention * 86400)
+    if generated_stems:
+        _retire_old_backups(destination_path, generated_stems, started - retention * 86400)
     finished = time.time()
     if files and (errors or skipped):
         status = "partial"
@@ -282,9 +279,6 @@ class BackupScheduler:
         # not suppress the next scheduler tick until tomorrow.
         if result.status in {"succeeded", "skipped"}:
             self.store.set_runtime_state(BACKUP_RUN_DATE_KEY, run_date, updated_at=local_now.timestamp())
-            # A success resets the same-day retry counter; otherwise a failure
-            # count accumulated on an earlier day would keep capping the daily
-            # retries at one forever.
             if self.store.get_runtime_state(BACKUP_RETRY_COUNT_KEY) is not None:
                 self.store.delete_runtime_state(BACKUP_RETRY_COUNT_KEY)
         else:
@@ -295,8 +289,10 @@ class BackupScheduler:
             retry_count = 0
             if retry_state is not None:
                 try:
-                    retry_count = max(0, int(str(retry_state.get("value") or "") or 0))
-                except (TypeError, ValueError):
+                    last_attempt = self._local_now(float(retry_state["updated_at"]))
+                    if last_attempt.date() == local_now.date():
+                        retry_count = max(0, int(retry_state["value"]))
+                except (KeyError, TypeError, ValueError, OverflowError, OSError):
                     retry_count = 0
             retry_count += 1
             self.store.set_runtime_state(
